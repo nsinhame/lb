@@ -1,3 +1,6 @@
 # Ignore Python reference implementations (not part of the Rust load balancer)
 plgb/
 telethon-plgb/
+
+# Rust build artifacts
+target/

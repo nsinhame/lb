@@ -23,8 +23,17 @@ pub struct PayloadRestPath {
     rest: String,
 }
 
-/// Shared request pipeline for both /t/dl and /t/wt.
-async fn serve_telethon(state: &AppState, headers: &HeaderMap, path: &str, payload: &str, mut rest: String) -> Response {
+/// Shared request pipeline for both /t/dl and /t/wt. `is_admin` is true for
+/// the `/t/dl/a/...` and `/t/wt/a/...` bypass links, which skip the arolinks
+/// per-user ad gate.
+async fn serve_telethon(
+    state: &AppState,
+    headers: &HeaderMap,
+    path: &str,
+    payload: &str,
+    mut rest: String,
+    is_admin: bool,
+) -> Response {
     // 0. Ad callback: <token>/<sig> — a valid, unexpired token proves the user
     //    went through the ad flow, so record the watch time and redirect to
     //    the clean link. An invalid/expired token-shaped segment is stripped
@@ -43,7 +52,9 @@ async fn serve_telethon(state: &AppState, headers: &HeaderMap, path: &str, paylo
     let sig = rest;
 
     // 1. Per-user ad gate (independent LB_SHOW_ADS_TELETHON toggle from plgb's).
-    if state.config.show_ads_telethon
+    //    Skipped for admin bypass links (/t/dl/a/..., /t/wt/a/...).
+    if !is_admin
+        && state.config.show_ads_telethon
         && state.config.arolinks_api.is_some()
         && telethon_should_show_ads(state, payload).await
     {
@@ -69,7 +80,7 @@ pub async fn t_dl(
     Path(PayloadRestPath { payload, rest }): Path<PayloadRestPath>,
     headers: HeaderMap,
 ) -> Response {
-    serve_telethon(&state, &headers, "dl", &payload, rest).await
+    serve_telethon(&state, &headers, "dl", &payload, rest, false).await
 }
 
 pub async fn t_wt(
@@ -77,5 +88,22 @@ pub async fn t_wt(
     Path(PayloadRestPath { payload, rest }): Path<PayloadRestPath>,
     headers: HeaderMap,
 ) -> Response {
-    serve_telethon(&state, &headers, "wt", &payload, rest).await
+    serve_telethon(&state, &headers, "wt", &payload, rest, false).await
+}
+
+/// Admin bypass variants: `/t/dl/a/:payload/*rest` and `/t/wt/a/:payload/*rest`.
+pub async fn t_dl_admin(
+    State(state): State<AppState>,
+    Path(PayloadRestPath { payload, rest }): Path<PayloadRestPath>,
+    headers: HeaderMap,
+) -> Response {
+    serve_telethon(&state, &headers, "dl", &payload, rest, true).await
+}
+
+pub async fn t_wt_admin(
+    State(state): State<AppState>,
+    Path(PayloadRestPath { payload, rest }): Path<PayloadRestPath>,
+    headers: HeaderMap,
+) -> Response {
+    serve_telethon(&state, &headers, "wt", &payload, rest, true).await
 }

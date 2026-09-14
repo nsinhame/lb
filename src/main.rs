@@ -62,9 +62,9 @@ use routes::ad_tokens::{ad_tokens_callback, ad_tokens_entry, t_ad_tokens_callbac
 use routes::cdn_admin::{add_cdn, add_cdn_telethon, reload_special};
 use routes::dashboard::nitai;
 use routes::health::health;
-use routes::plgb_links::{dl, watch};
+use routes::plgb_links::{dl, dl_admin, watch, watch_admin};
 use routes::stats::stats;
-use routes::telethon_links::{t_dl, t_wt};
+use routes::telethon_links::{t_dl, t_dl_admin, t_wt, t_wt_admin};
 use state::{AppState, BestCdnCache, CdnDb};
 use trusted_hosts::rebuild_trusted_hosts;
 
@@ -305,13 +305,19 @@ async fn main() -> anyhow::Result<()> {
         app = app
             .route("/add_cdn", post(add_cdn))
             .route("/dl/:hash/*filename", get(dl))
-            .route("/watch/:hash/*filename", get(watch));
+            .route("/watch/:hash/*filename", get(watch))
+            // Admin bypass: /dl/a/... and /watch/a/... skip arolinks ad gating.
+            .route("/dl/a/:hash/*filename", get(dl_admin))
+            .route("/watch/a/:hash/*filename", get(watch_admin));
     }
     if state.config.enable_telethon {
         app = app
             .route("/add_cdn_telethon", post(add_cdn_telethon))
             .route("/t/dl/:payload/*rest", get(t_dl))
             .route("/t/wt/:payload/*rest", get(t_wt))
+            // Admin bypass: /t/dl/a/... and /t/wt/a/... skip arolinks ad gating.
+            .route("/t/dl/a/:payload/*rest", get(t_dl_admin))
+            .route("/t/wt/a/:payload/*rest", get(t_wt_admin))
             .route("/t/ad-tokens/:user_id/:rand", get(t_ad_tokens_entry))
             .route("/t/ad-tokens/:user_id/:rand/:token", get(t_ad_tokens_callback));
     }

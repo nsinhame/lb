@@ -57,7 +57,9 @@ async fn serve_watch(state: &AppState, hash: &str, filename: &str, headers: Head
     }
 }
 
-/// Shared request pipeline for both /dl and /watch.
+/// Shared request pipeline for both /dl and /watch. `is_admin` is true for the
+/// `/dl/a/...` and `/watch/a/...` bypass links, which skip all arolinks ad
+/// gating (special-hash forced ad, referer blocking, per-user ad gate).
 async fn handle_link(
     state: AppState,
     addr: SocketAddr,
@@ -65,6 +67,7 @@ async fn handle_link(
     hash: String,
     mut filename: String,
     headers: HeaderMap,
+    is_admin: bool,
 ) -> Response {
     let ip = addr.ip().to_string();
 
@@ -87,19 +90,23 @@ async fn handle_link(
         }
     }
 
-    // 1. Special hash → forced ad flow (unchanged).
-    if let Some(stype) = state.special_hashes.get(&hash).map(|v| v.clone()) {
-        return handle_special_redirect(&state, &stype).await;
+    // 1. Special hash → forced ad flow. Admin bypass links skip this.
+    if !is_admin {
+        if let Some(stype) = state.special_hashes.get(&hash).map(|v| v.clone()) {
+            return handle_special_redirect(&state, &stype).await;
+        }
     }
 
-    // 2. Referer blocking (unchanged).
-    if referer_blocked(&state, &headers, &ip).await {
+    // 2. Referer blocking. Admin bypass links skip this.
+    if !is_admin && referer_blocked(&state, &headers, &ip).await {
         return handle_special_redirect(&state, "one_ad").await;
     }
 
     // 3. Per-user ad gate. Skipped when ads are disabled for plgb
-    //    (LB_SHOW_ADS_PLGB) or arolinks is not configured.
-    if state.config.show_ads_plgb
+    //    (LB_SHOW_ADS_PLGB), arolinks is not configured, or the link is an
+    //    admin bypass link (/dl/a/..., /watch/a/...).
+    if !is_admin
+        && state.config.show_ads_plgb
         && state.config.arolinks_api.is_some()
         && should_show_ads(&state, &hash).await
     {
@@ -131,7 +138,7 @@ pub async fn dl(
     Path(HashFilePath { hash, filename }): Path<HashFilePath>,
     headers: HeaderMap,
 ) -> Response {
-    handle_link(state, addr, LinkKind::Dl, hash, filename, headers).await
+    handle_link(state, addr, LinkKind::Dl, hash, filename, headers, false).await
 }
 
 pub async fn watch(
@@ -140,5 +147,24 @@ pub async fn watch(
     Path(HashFilePath { hash, filename }): Path<HashFilePath>,
     headers: HeaderMap,
 ) -> Response {
-    handle_link(state, addr, LinkKind::Watch, hash, filename, headers).await
+    handle_link(state, addr, LinkKind::Watch, hash, filename, headers, false).await
+}
+
+/// Admin bypass variants: `/dl/a/:hash/*filename` and `/watch/a/:hash/*filename`.
+pub async fn dl_admin(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Path(HashFilePath { hash, filename }): Path<HashFilePath>,
+    headers: HeaderMap,
+) -> Response {
+    handle_link(state, addr, LinkKind::Dl, hash, filename, headers, true).await
+}
+
+pub async fn watch_admin(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Path(HashFilePath { hash, filename }): Path<HashFilePath>,
+    headers: HeaderMap,
+) -> Response {
+    handle_link(state, addr, LinkKind::Watch, hash, filename, headers, true).await
 }

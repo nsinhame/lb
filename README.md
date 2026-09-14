@@ -147,6 +147,8 @@ Registered when `LB_ENABLE_PLGB` (default):
 | POST | `/add_cdn` | Admin-only: register plgb CDN URL(s). Body `{"urls": ["https://..."]}`. Requires `x-admin-key`. |
 | GET | `/dl/:hash/*filename` | Download link — redirects to the best plgb CDN (after ad/rate-limit/referer gating). |
 | GET | `/watch/:hash/*filename` | Streaming watch link — proxied + HTML-rewritten from the best plgb CDN. |
+| GET | `/dl/a/:hash/*filename` | Admin bypass download link — same as `/dl/...` but skips all arolinks ad gating. |
+| GET | `/watch/a/:hash/*filename` | Admin bypass watch link — same as `/watch/...` but skips all arolinks ad gating. |
 
 Registered when `LB_ENABLE_TELETHON` (default):
 
@@ -155,6 +157,8 @@ Registered when `LB_ENABLE_TELETHON` (default):
 | POST | `/add_cdn_telethon` | Admin-only: register telethon-plgb CDN URL(s). Same body/auth as `/add_cdn`. |
 | GET | `/t/dl/:payload/*rest` | Download link — redirects to the best telethon-plgb CDN. |
 | GET | `/t/wt/:payload/*rest` | Inline-watch link — redirects to the best telethon-plgb CDN. |
+| GET | `/t/dl/a/:payload/*rest` | Admin bypass download link — same as `/t/dl/...` but skips the arolinks ad gate. |
+| GET | `/t/wt/a/:payload/*rest` | Admin bypass watch link — same as `/t/wt/...` but skips the arolinks ad gate. |
 | GET | `/t/ad-tokens/:user_id/:rand` | telethon-plgb "pre-watch an ad" entry point. |
 | GET | `/t/ad-tokens/:user_id/:rand/:token` | telethon-plgb ad-watch callback. |
 
