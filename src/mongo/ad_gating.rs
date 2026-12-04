@@ -2,7 +2,6 @@
 
 use mongodb::bson::{doc, Document};
 
-use crate::constants::{ACCOUNT_AGE_MIN_SECS, AD_INTERVAL_SECS, MIN_LINKS_FOR_ADS};
 use crate::mongo::bson_utils::{bson_to_f64, bson_to_i64};
 use crate::state::{AppState, CdnPool};
 use crate::time_utils::now_unix_f64;
@@ -30,13 +29,13 @@ pub async fn file_user_id(state: &AppState, hash: &str) -> Option<i64> {
 /// scan stops at `min` entries; the existing `{ user_id: 1, ... }` index prefix
 /// keeps the `$match` index-only, so no dedicated index is required. On error
 /// returns false (fail-safe: the user then looks "new", so no ads are shown).
-pub async fn user_has_min_files(state: &AppState, user_id: i64, min: u64) -> bool {
+async fn user_has_min_files(state: &AppState, user_id: i64, min: i64) -> bool {
     let Some(col) = state.mongo_col.as_ref() else {
         return false;
     };
     let pipeline = vec![
         doc! { "$match": { "user_id": user_id } },
-        doc! { "$limit": min as i64 },
+        doc! { "$limit": min },
         doc! { "$count": "n" },
     ];
     match col.aggregate(pipeline, None).await {
@@ -47,7 +46,7 @@ pub async fn user_has_min_files(state: &AppState, user_id: i64, min: u64) -> boo
                 .deserialize_current()
                 .ok()
                 .and_then(|d| bson_to_i64(d.get("n")))
-                .map(|n| n >= min as i64)
+                .map(|n| n >= min)
                 .unwrap_or(false),
             _ => false, // no matching files
         },
@@ -60,14 +59,8 @@ pub async fn user_has_min_files(state: &AppState, user_id: i64, min: u64) -> boo
 
 /// Decide whether the user who owns `hash` should be shown an ad.
 ///
-/// Only "established" users see ads — they must be at least 30 days old (by
-/// join_date) AND have generated at least MIN_LINKS_FOR_ADS links (file docs).
-/// For eligible users the usual ad_watch_time gate then applies:
-///   * ad_watch_time older than AD_INTERVAL_SECS (36 hours) → show ads
-///   * ad_watch_time field missing on an existing user doc → show ads
-/// Anything unresolvable (Mongo off, user/user_id/join_date missing, too new,
-/// too few links, or a query error) → serve directly (loop-safe: guarantees the
-/// post-ad callback can't re-trigger ads).
+/// Check the PLGB account-age and link-count minimums, then the ad timer.
+/// Missing eligibility data or a query error skips the ad.
 pub async fn should_show_ads(state: &AppState, hash: &str) -> bool {
     let Some(users) = state.mongo_users_col.as_ref() else {
         return false;
@@ -91,15 +84,16 @@ pub async fn should_show_ads(state: &AppState, hash: &str) -> bool {
     }
 
     let now = now_unix_f64();
+    let policy = &state.config.ad_policy_plgb;
 
-    // Established-user gate 1: account at least 30 days old.
-    match bson_to_f64(user_doc.get("join_date")) {
-        Some(joined) if now - joined >= ACCOUNT_AGE_MIN_SECS => {}
-        _ => return false, // too new, or join_date missing/unreadable → no ads
+    if policy.min_account_age_secs > 0.0 {
+        match bson_to_f64(user_doc.get("join_date")) {
+            Some(joined) if now - joined >= policy.min_account_age_secs => {}
+            _ => return false,
+        }
     }
 
-    // Established-user gate 2: at least 30 generated links.
-    if !user_has_min_files(state, uid, MIN_LINKS_FOR_ADS).await {
+    if policy.min_links > 0 && !user_has_min_files(state, uid, policy.min_links).await {
         return false;
     }
 
@@ -146,8 +140,12 @@ impl AdSubject {
 }
 
 pub async fn ad_is_due(state: &AppState, subject: AdSubject, now: f64) -> bool {
+    let interval_secs = match subject.pool() {
+        CdnPool::Plgb => state.config.ad_policy_plgb.interval_secs,
+        CdnPool::Telethon => state.config.ad_policy_telethon.interval_secs,
+    };
     match user_ad_watch_time(state, subject).await {
-        Some(Some(time)) => now - time > AD_INTERVAL_SECS,
+        Some(Some(time)) => now - time > interval_secs,
         Some(None) => true,
         None => false,
     }

@@ -97,6 +97,18 @@ All configuration is via environment variables (loaded from `.env` if present).
 
 Any of these accept `0`/`false`/`no`/`off` (case-insensitive) to disable; anything else, or unset, means on.
 
+### Per-pool ad thresholds
+
+These settings apply when a regular download or watch link is opened. Set them independently in Koyeb and restart the load balancer. Unset variables keep the defaults; invalid values prevent startup and report the variable name.
+
+| PLGB | Telethon | Default | Meaning |
+|---|---|---:|---|
+| `LB_AD_MIN_ACCOUNT_AGE_DAYS_PLGB` | `LB_AD_MIN_ACCOUNT_AGE_DAYS_TELETHON` | `30` | Minimum account age in days. |
+| `LB_AD_MIN_LINKS_PLGB` | `LB_AD_MIN_LINKS_TELETHON` | `30` | Minimum generated links. Telethon counts links on the originating bot only. |
+| `LB_AD_INTERVAL_HOURS_PLGB` | `LB_AD_INTERVAL_HOURS_TELETHON` | `36` | Hours before an eligible user is shown another ad. Telethon tracks this independently per bot. |
+
+Use non-negative whole numbers. Set a minimum to `0` to skip that requirement, or the interval to `0` for no cooldown (banked ad-free time still applies). These settings do not change the Plus bypass, PLGB's special-hash and referer rules, or the amount of time granted by pre-watching an ad.
+
 ### CDN seeding
 
 | Variable | Description |
@@ -133,7 +145,7 @@ Unset `LB_MONGO_TELETHON_URI` disables telethon-plgb ad gating (pure load balanc
 | `LB_MONGO_TELETHON_DBNAME` | `TGFS` | Database name (matches telethon-plgb's own default). |
 | `LB_MONGO_TELETHON_INDEX_URI`, `LB_MONGO_TELETHON_INDEX_URI1`, `LB_MONGO_TELETHON_INDEX_URI2`, ... | — | Optional sharded `user_files` connections — copy telethon-plgb's own `MONGODB_INDEX_URI[N]` values verbatim. Falls back to a single shard on the primary connection if unset. |
 
-Telethon ad timers and pre-watch credit are independent for each **bot/user pair**. A user must meet the same account-age threshold as in PLGB and have at least 30 links on that bot. Existing Telethon-wide timers are not imported because they have no bot ID. Existing download/watch links without a bot ID still work, but skip per-bot ads.
+Telethon ad timers and pre-watch credit are independent for each **bot/user pair**. Telethon uses its own account-age and per-bot link thresholds. Existing Telethon-wide timers are not imported because they have no bot ID. Existing download/watch links without a bot ID still work, but skip per-bot ads.
 
 Deploy the updated Telethon code as well as the load balancer so newly generated links include the bot ID. The local `telethon-plgb` checkout is ignored by this repository; for a separate, unmodified Telethon checkout, run `git apply` with the absolute path to [telethon-bot-ads.patch](patches/telethon-bot-ads.patch) from its root before deploying.
 

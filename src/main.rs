@@ -81,7 +81,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let config = Arc::new(Config::from_env());
+    let config = Arc::new(Config::from_env()?);
 
     // Validate required env vars – fail fast with a clear error message
     if config.admin_key.is_empty() {

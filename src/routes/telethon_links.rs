@@ -41,7 +41,8 @@ async fn serve_telethon(
     let mut completed_ad = false;
     // 0. Ad callback: <token>/<sig> — a valid, unexpired token proves the user
     //    went through the ad flow, so record the watch time and redirect to
-    //    the clean link. An invalid/expired token-shaped segment is stripped
+    //    the clean link when there is a cooldown. With no cooldown, serve this
+    //    request without re-gating. An invalid/expired token-shaped segment is stripped
     //    so the request re-gates instead of leaking it into the CDN path.
     if let Some(slash) = rest.find('/') {
         let seg = rest[..slash].to_string();
@@ -49,7 +50,9 @@ async fn serve_telethon(
             let sig = rest[slash + 1..].to_string();
             if ads_enabled && verify_telethon_ad_token(&state.config.ad_secret, path, payload, &sig, &seg) {
                 if let Some(subject) = subject {
-                    if set_ad_watch_time(state, subject, now_unix_f64()).await {
+                    if set_ad_watch_time(state, subject, now_unix_f64()).await
+                        && state.config.ad_policy_telethon.interval_secs > 0.0
+                    {
                         return redirect_to(state, &format!("/t/{}/{}/{}", path, payload, sig));
                     }
                 }

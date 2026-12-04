@@ -2,6 +2,37 @@
 
 use std::{collections::HashSet, time::Duration};
 
+use anyhow::{Context, Result};
+
+pub struct AdPolicy {
+    pub min_account_age_secs: f64,
+    pub min_links: i64,
+    pub interval_secs: f64,
+}
+
+impl AdPolicy {
+    fn from_env(pool: &str) -> Result<Self> {
+        let read = |setting, default| {
+            let name = format!("LB_AD_{}_{pool}", setting);
+            match std::env::var(&name) {
+                Ok(value) => value
+                    .trim()
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|&n| n >= 0)
+                    .with_context(|| format!("{name} must be a non-negative whole number")),
+                Err(std::env::VarError::NotPresent) => Ok(default),
+                Err(err) => Err(err).with_context(|| format!("Reading {name}")),
+            }
+        };
+        Ok(Self {
+            min_account_age_secs: read("MIN_ACCOUNT_AGE_DAYS", 30)? as f64 * 86_400.0,
+            min_links: read("MIN_LINKS", 30)?,
+            interval_secs: read("INTERVAL_HOURS", 36)? as f64 * 3_600.0,
+        })
+    }
+}
+
 pub struct Config {
     pub arolinks_api: Option<String>,
     pub arolinks_endpoint: String,
@@ -12,6 +43,8 @@ pub struct Config {
     pub show_ads_plgb: bool,
     /// Master switch for showing ads on telethon-plgb links (LB_SHOW_ADS_TELETHON; default on).
     pub show_ads_telethon: bool,
+    pub ad_policy_plgb: AdPolicy,
+    pub ad_policy_telethon: AdPolicy,
     pub tg_redirect: String,
     /// Master switch for the plgb CDN pool/routes (LB_ENABLE_PLGB; default on).
     pub enable_plgb: bool,
@@ -27,7 +60,7 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn from_env() -> Self {
+    pub fn from_env() -> Result<Self> {
         let poll_interval: u64 = std::env::var("LB_POLL_INTERVAL")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -67,13 +100,15 @@ impl Config {
             .map(|v| !matches!(v.trim().to_lowercase().as_str(), "0" | "false" | "no" | "off"))
             .unwrap_or(true);
 
-        Config {
+        Ok(Config {
             arolinks_api: std::env::var("AROLINKS_API_TOKEN").ok(),
             arolinks_endpoint: "https://arolinks.com/api".to_string(),
             admin_key,
             ad_secret,
             show_ads_plgb,
             show_ads_telethon,
+            ad_policy_plgb: AdPolicy::from_env("PLGB")?,
+            ad_policy_telethon: AdPolicy::from_env("TELETHON")?,
             tg_redirect: std::env::var("REDIRECT_TO").unwrap_or_default(),
             enable_plgb,
             enable_telethon,
@@ -98,7 +133,7 @@ impl Config {
                 .filter(|s| !s.is_empty())
                 .collect(),
             best_cdn_ttl: Duration::from_secs(poll_interval),
-        }
+        })
     }
 }
 

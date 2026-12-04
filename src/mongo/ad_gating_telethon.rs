@@ -2,7 +2,6 @@
 
 use mongodb::bson::doc;
 
-use crate::constants::{ACCOUNT_AGE_MIN_SECS, MIN_LINKS_FOR_ADS};
 use crate::mongo::ad_gating::{ad_is_due, AdSubject};
 use crate::mongo::bson_utils::{bson_datetime_to_f64, bson_to_i64};
 use crate::state::AppState;
@@ -22,7 +21,7 @@ pub fn telethon_ad_subject(payload_b64: &str) -> Option<AdSubject> {
 }
 
 /// Count files for this user and bot across the user's index shards.
-async fn telethon_user_has_min_files(state: &AppState, user_id: i64, bot_id: i64, min: u64, uf_clusters: &[i64]) -> bool {
+async fn telethon_user_has_min_files(state: &AppState, user_id: i64, bot_id: i64, min: i64, uf_clusters: &[i64]) -> bool {
     let cols = &state.mongo_user_files_cols_telethon;
     if cols.is_empty() {
         return false;
@@ -39,7 +38,7 @@ async fn telethon_user_has_min_files(state: &AppState, user_id: i64, bot_id: i64
     let mut total: i64 = 0;
     for idx in cluster_indices {
         let Some(col) = cols.get(idx) else { continue };
-        let remaining = min as i64 - total;
+        let remaining = min - total;
         if remaining <= 0 {
             return true;
         }
@@ -65,14 +64,10 @@ async fn telethon_user_has_min_files(state: &AppState, user_id: i64, bot_id: i64
             }
         }
     }
-    total >= min as i64
+    total >= min
 }
 
-/// Decide whether this user should be shown an ad for the originating bot.
-/// an ad. Mirrors plgb's `should_show_ads` gate-for-gate (Plus-plan bypass,
-/// 30-day account age, 30+ links, then the ad_watch_time timer) against
-/// telethon-plgb's own schema instead. Anything unresolvable → no ads
-/// (loop-safe, same fail-open direction as plgb).
+/// Check Telethon's account-age and per-bot link-count minimums, then the ad timer.
 pub async fn telethon_should_show_ads(state: &AppState, subject: AdSubject) -> bool {
     let Some(users) = state.mongo_users_col_telethon.as_ref() else {
         return false;
@@ -97,21 +92,23 @@ pub async fn telethon_should_show_ads(state: &AppState, subject: AdSubject) -> b
     }
 
     let now = now_unix_f64();
+    let policy = &state.config.ad_policy_telethon;
 
-    // Established-user gate 1: account at least 30 days old (join_date is a
-    // real BSON DateTime here, unlike plgb's numeric join_date).
-    match bson_datetime_to_f64(user_doc.get("join_date")) {
-        Some(joined) if now - joined >= ACCOUNT_AGE_MIN_SECS => {}
-        _ => return false,
+    if policy.min_account_age_secs > 0.0 {
+        match bson_datetime_to_f64(user_doc.get("join_date")) {
+            Some(joined) if now - joined >= policy.min_account_age_secs => {}
+            _ => return false,
+        }
     }
 
-    // Established-user gate 2: at least 30 generated links, across uf_clusters.
-    let uf_clusters: Vec<i64> = user_doc
-        .get_array("uf_clusters")
-        .map(|arr| arr.iter().filter_map(|b| bson_to_i64(Some(b))).collect())
-        .unwrap_or_default();
-    if !telethon_user_has_min_files(state, user_id, bot_id, MIN_LINKS_FOR_ADS, &uf_clusters).await {
-        return false;
+    if policy.min_links > 0 {
+        let uf_clusters: Vec<i64> = user_doc
+            .get_array("uf_clusters")
+            .map(|arr| arr.iter().filter_map(|b| bson_to_i64(Some(b))).collect())
+            .unwrap_or_default();
+        if !telethon_user_has_min_files(state, user_id, bot_id, policy.min_links, &uf_clusters).await {
+            return false;
+        }
     }
 
     ad_is_due(state, subject, now).await

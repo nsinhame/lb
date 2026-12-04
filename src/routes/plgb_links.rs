@@ -76,8 +76,8 @@ async fn handle_link(
     // 0. Ad callback: the arolinks destination is /<kind>/<hash>/<token>/<filename>,
     //    where <token> is an HMAC signature only this server can produce. A valid,
     //    unexpired token proves the user really went through the ad flow, so we
-    //    record the watch time and redirect to the real link (which then serves
-    //    directly, since the freshly-set ad_watch_time is < 2 days old). A
+    //    record the watch time and redirect to the real link when there is a
+    //    cooldown. With no cooldown, serve this request without re-gating. A
     //    token-shaped but invalid/expired segment is stripped so the request
     //    re-gates (shows a fresh ad) instead of leaking it into the CDN path.
     if let Some(slash) = filename.find('/') {
@@ -85,7 +85,9 @@ async fn handle_link(
         if looks_like_ad_token(&seg) {
             let rest = filename[slash + 1..].to_string();
             if ads_enabled && verify_ad_token(&state.config.ad_secret, kind, &hash, &rest, &seg) {
-                if update_ad_watch_time(&state, &hash).await {
+                if update_ad_watch_time(&state, &hash).await
+                    && state.config.ad_policy_plgb.interval_secs > 0.0
+                {
                     return redirect_to(&state, &format!("/{}/{}/{}", kind.path(), hash, rest));
                 }
                 completed_ad = true;
