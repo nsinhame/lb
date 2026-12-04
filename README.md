@@ -83,7 +83,7 @@ All configuration is via environment variables (loaded from `.env` if present).
 | `LB_TTL_SECONDS` | `18000` (5h) | Sliding window for the rate limiter. |
 | `LB_REDIRECT_CODE` | `307` | HTTP status used for CDN redirects. |
 | `LB_REFERER_WHITELIST` | *(empty)* | Comma-separated list of allowed referer hostnames (suffix-matched). CDN hostnames and loopback are always trusted. plgb only. |
-| `AROLINKS_API_TOKEN` | *(unset)* | Enables ad monetization. Without it, ad flows fall back to a direct redirect. |
+| `AROLINKS_API_TOKEN` | *(unset)* | Enables Arolinks. Without it, links skip Arolinks and pre-watch is unavailable. |
 | `IS_LEADER` | `1` | Set to `0` to disable this instance's CDN pollers (e.g. secondary replicas). Not needed on Koyeb's free tier (single instance). |
 
 ### Per-pool switches
@@ -92,8 +92,8 @@ All configuration is via environment variables (loaded from `.env` if present).
 |---|---|---|
 | `LB_ENABLE_PLGB` | on | Removes `/add_cdn`, `/dl/*`, `/watch/*`, skips the plgb poller and CDN loading entirely. |
 | `LB_ENABLE_TELETHON` | on | Removes `/add_cdn_telethon`, `/t/dl/*`, `/t/wt/*`, `/t/ad-tokens/*`, skips the telethon poller and CDN loading entirely. |
-| `LB_SHOW_ADS_PLGB` | on | Skips the per-user ad gate on `/dl` and `/watch`; `/ad-tokens` shows an "ads are off" page. |
-| `LB_SHOW_ADS_TELETHON` | on | Same, for `/t/dl` and `/t/wt`. |
+| `LB_SHOW_ADS_PLGB` | on | Disables all PLGB Arolinks ads. Special-hash and blocked-referer redirects still go straight to Telegram; `/ad-tokens` shows an "ads are off" page. |
+| `LB_SHOW_ADS_TELETHON` | on | Disables Telethon Arolinks ads on `/t/dl`, `/t/wt`, and `/t/ad-tokens`. |
 
 Any of these accept `0`/`false`/`no`/`off` (case-insensitive) to disable; anything else, or unset, means on.
 
@@ -106,16 +106,22 @@ Any of these accept `0`/`false`/`no`/`off` (case-insensitive) to disable; anythi
 
 CDNs can also be registered live via `POST /add_cdn` / `POST /add_cdn_telethon` (see below).
 
-### MongoDB — plgb + LB bookkeeping
+### MongoDB — dedicated load balancer database
 
-Unset `MONGO_URL` disables special hashes, CDN persistence (falls back to in-memory-only, per-instance) and plgb ad gating.
+Set `LB_MONGO_URI` to the new MongoDB connection string. The load balancer uses the database named in that URI, or `loadbalancer` if none is named. Both CDN registries and ad-watch timers live there. Without it, CDN state is local and per-user ad timers are disabled; the load balancer does not write to PLGB as a fallback.
+
+On the **first Koyeb restart**, keep the existing PLGB MongoDB env vars set. Before serving traffic, the load balancer copies both CDN registries and existing PLGB ad-watch timers into the new database. It records completion only after a successful copy. An interrupted startup retries without overwriting destination records, and later restarts skip the import. The source is not modified. Start with one instance for the initial import, and make sure it has time to finish before the startup health check times out.
+
+### MongoDB — PLGB source data
+
+The load balancer still reads PLGB's own file ownership, special-hash settings, and user eligibility from PLGB MongoDB. This keeps changes from the PLGB bot live without copying its file or user records.
 
 | Variable | Default | Description |
 |---|---|---|
-| `MONGO_URL` | — | Connection string. Setting this enables the block below. |
+| `MONGO_URL` | — | PLGB connection string, used read-only for migration and live PLGB metadata. |
 | `MONGO_DB_NAME` | — | Required if `MONGO_URL` is set. |
 | `MONGO_DB_COLLECTION_NAME_PLGB` | — | Required if `MONGO_URL` is set. plgb's "file" collection — also holds `special_type` and each file's owner `user_id`. |
-| `MONGO_USERS_COLLECTION_NAME_PLGB` | `users` | Collection holding `id`, `Plan`, `join_date`, and the LB-managed `ad_watch_time`. |
+| `MONGO_USERS_COLLECTION_NAME_PLGB` | `users` | Collection holding `id`, `Plan`, and `join_date`. The old `ad_watch_time` is read only during migration. |
 
 ### MongoDB — telethon-plgb ad gating (optional, independent deployment)
 
@@ -126,6 +132,10 @@ Unset `LB_MONGO_TELETHON_URI` disables telethon-plgb ad gating (pure load balanc
 | `LB_MONGO_TELETHON_URI` | — | telethon-plgb's own primary MongoDB URI (same value as its `MONGODB_URI`). |
 | `LB_MONGO_TELETHON_DBNAME` | `TGFS` | Database name (matches telethon-plgb's own default). |
 | `LB_MONGO_TELETHON_INDEX_URI`, `LB_MONGO_TELETHON_INDEX_URI1`, `LB_MONGO_TELETHON_INDEX_URI2`, ... | — | Optional sharded `user_files` connections — copy telethon-plgb's own `MONGODB_INDEX_URI[N]` values verbatim. Falls back to a single shard on the primary connection if unset. |
+
+Telethon ad timers and pre-watch credit are independent for each **bot/user pair**. A user must meet the same account-age threshold as in PLGB and have at least 30 links on that bot. Existing Telethon-wide timers are not imported because they have no bot ID. Existing download/watch links without a bot ID still work, but skip per-bot ads.
+
+Deploy the updated Telethon code as well as the load balancer so newly generated links include the bot ID. The local `telethon-plgb` checkout is ignored by this repository; for a separate, unmodified Telethon checkout, run `git apply` with the absolute path to [telethon-bot-ads.patch](patches/telethon-bot-ads.patch) from its root before deploying.
 
 ## API routes
 
@@ -159,8 +169,8 @@ Registered when `LB_ENABLE_TELETHON` (default):
 | GET | `/t/wt/:payload/*rest` | Inline-watch link — redirects to the best telethon-plgb CDN. |
 | GET | `/t/dl/a/:payload/*rest` | Admin bypass download link — same as `/t/dl/...` but skips the arolinks ad gate. |
 | GET | `/t/wt/a/:payload/*rest` | Admin bypass watch link — same as `/t/wt/...` but skips the arolinks ad gate. |
-| GET | `/t/ad-tokens/:user_id/:rand` | telethon-plgb "pre-watch an ad" entry point. |
-| GET | `/t/ad-tokens/:user_id/:rand/:token` | telethon-plgb ad-watch callback. |
+| GET | `/t/ad-tokens/:bot_id/:user_id/:rand` | Telethon "pre-watch an ad" entry point for one bot. |
+| GET | `/t/ad-tokens/:bot_id/:user_id/:rand/:token` | Telethon ad-watch callback for that bot. |
 
 ## Deploying on Koyeb (free tier)
 
@@ -168,7 +178,7 @@ This repo's `Dockerfile` is a two-stage build (compiles with `cargo build --rele
 
 Notes specific to the free tier:
 
-- The free tier runs a **single instance** with **ephemeral storage** — the embedded LMDB registry (`cdn.lmdb/`) does not persist across redeploys/restarts. Configure `MONGO_URL` so the CDN registry (and special hashes / ad gating, if used) survive restarts: on boot the LB reloads any Mongo-persisted CDNs into LMDB before re-polling them.
+- The free tier runs a **single instance** with **ephemeral storage** — the embedded LMDB registry (`cdn.lmdb/`) does not persist across redeploys/restarts. Set `LB_MONGO_URI` as a secret so CDN registrations and ad-watch timers survive restarts. On boot the LB reloads Mongo-persisted CDNs into LMDB before re-polling them.
 - Leave `IS_LEADER` unset (defaults to on) — it exists for disabling the poller on secondary replicas, which the free tier doesn't have.
 - Koyeb sets `PORT` automatically; the app already binds to it (defaulting to `8000` if unset).
 - Set the Koyeb health-check path to `/health`.

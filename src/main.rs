@@ -3,7 +3,7 @@
 //! Stack:
 //!   axum 0.7  – HTTP server
 //!   heed 0.20 – embedded LMDB for CDN registry
-//!   mongodb   – special-hash store (MONGO_URL)
+//!   mongodb   – LB persistence and downstream ad eligibility
 //!   reqwest   – outbound HTTP (health checks, Arolinks, streaming proxy)
 //!   dashmap   – lock-free concurrent rate-limiter map
 //!
@@ -56,6 +56,7 @@ use tokio::sync::RwLock;
 
 use config::{numbered_env_values, Config};
 use mongo::cdn_registry::{load_persisted_cdns, seed_cdns_from_env};
+use mongo::lb_store;
 use mongo::special_hashes::load_special_hashes;
 use poller::poller_task;
 use routes::ad_tokens::{ad_tokens_callback, ad_tokens_entry, t_ad_tokens_callback, t_ad_tokens_entry};
@@ -151,13 +152,7 @@ async fn main() -> anyhow::Result<()> {
         .user_agent("loadbalancer-rs/1.0")
         .build()?;
 
-    // MongoDB for special hashes, CDN persistence, and per-user ad gating – MONGO_URL triggers all
-    let (mongo_col, mongo_cdn_col, mongo_cdn_col_telethon, mongo_users_col): (
-        Option<mongodb::Collection<mongodb::bson::Document>>,
-        Option<mongodb::Collection<mongodb::bson::Document>>,
-        Option<mongodb::Collection<mongodb::bson::Document>>,
-        Option<mongodb::Collection<mongodb::bson::Document>>,
-    ) = if let Ok(mongo_url) = std::env::var("MONGO_URL") {
+    let (plgb_db, mongo_col, mongo_users_col) = if let Ok(mongo_url) = std::env::var("MONGO_URL") {
         let db_name = std::env::var("MONGO_DB_NAME")
             .map_err(|_| anyhow::anyhow!("MONGO_DB_NAME env var is required when MONGO_URL is set"))?;
         let col_name = std::env::var("MONGO_DB_COLLECTION_NAME_PLGB")
@@ -167,22 +162,22 @@ async fn main() -> anyhow::Result<()> {
         let mongo_client = mongodb::Client::with_uri_str(&mongo_url).await?;
         let db = mongo_client.database(&db_name);
         let special_col = db.collection::<mongodb::bson::Document>(&col_name);
-        let cdn_col = db.collection::<mongodb::bson::Document>("cdn_registry");
-        let cdn_col_telethon = db.collection::<mongodb::bson::Document>("cdn_registry_telethon");
         let users_col = db.collection::<mongodb::bson::Document>(&users_col_name);
-        tracing::info!("Connected to MongoDB ({}.{}) for special hashes / file records", db_name, col_name);
-        tracing::info!("Using MongoDB cdn_registry / cdn_registry_telethon collections for CDN persistence");
-        tracing::info!("Using MongoDB '{}' collection for per-user ad gating", users_col_name);
-        (Some(special_col), Some(cdn_col), Some(cdn_col_telethon), Some(users_col))
+        (Some(db), Some(special_col), Some(users_col))
     } else {
-        tracing::warn!("MONGO_URL not set – special hashes, CDN persistence, and ad gating disabled");
-        (None, None, None, None)
+        tracing::warn!("MONGO_URL not set - PLGB special hashes and user eligibility unavailable");
+        (None, None, None)
     };
 
-    // telethon-plgb ad gating: an entirely separate Mongo deployment from the
-    // one above (MONGO_URL is plgb + LB-registry bookkeeping only). Mirrors
-    // telethon-plgb's own MONGODB_URI/MONGODB_DBNAME/MONGODB_INDEX_URI[N] —
-    // copy the same values here with the LB_MONGO_TELETHON_ prefix.
+    let lb_db = lb_store::open().await?;
+    if let Some(db) = &lb_db {
+        use anyhow::Context;
+        lb_store::migrate(db, plgb_db.as_ref(), mongo_users_col.as_ref())
+            .await
+            .context("Bootstrapping LB MongoDB from legacy PLGB MongoDB")?;
+    }
+
+    // Telethon's own primary and index databases supply ad eligibility only.
     let (mongo_users_col_telethon, mongo_user_files_cols_telethon): (
         Option<mongodb::Collection<mongodb::bson::Document>>,
         Vec<mongodb::Collection<mongodb::bson::Document>>,
@@ -221,8 +216,9 @@ async fn main() -> anyhow::Result<()> {
         lmdb_db,
         lmdb_db_telethon,
         mongo_col,
-        mongo_cdn_col,
-        mongo_cdn_col_telethon,
+        mongo_cdn_col: lb_db.as_ref().map(|db| db.collection(lb_store::CDN_PLGB)),
+        mongo_cdn_col_telethon: lb_db.as_ref().map(|db| db.collection(lb_store::CDN_TELETHON)),
+        mongo_ad_times: lb_db.as_ref().map(|db| db.collection(lb_store::AD_TIMES)),
         mongo_users_col,
         mongo_users_col_telethon,
         mongo_user_files_cols_telethon,
@@ -318,8 +314,8 @@ async fn main() -> anyhow::Result<()> {
             // Admin bypass: /t/dl/a/... and /t/wt/a/... skip arolinks ad gating.
             .route("/t/dl/a/:payload/*rest", get(t_dl_admin))
             .route("/t/wt/a/:payload/*rest", get(t_wt_admin))
-            .route("/t/ad-tokens/:user_id/:rand", get(t_ad_tokens_entry))
-            .route("/t/ad-tokens/:user_id/:rand/:token", get(t_ad_tokens_callback));
+            .route("/t/ad-tokens/:bot_id/:user_id/:rand", get(t_ad_tokens_entry))
+            .route("/t/ad-tokens/:bot_id/:user_id/:rand/:token", get(t_ad_tokens_callback));
     }
 
     let app = app.with_state(state);

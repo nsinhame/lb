@@ -14,8 +14,10 @@ use crate::ads::arolinks::telethon_ad_redirect;
 use crate::ads::tokens::{looks_like_ad_token, verify_telethon_ad_token};
 use crate::cdn_selection::get_best_cdn;
 use crate::http_utils::redirect_to;
-use crate::mongo::ad_gating_telethon::{telethon_should_show_ads, telethon_update_ad_watch_time};
+use crate::mongo::ad_gating::set_ad_watch_time;
+use crate::mongo::ad_gating_telethon::{telethon_ad_subject, telethon_should_show_ads};
 use crate::state::{AppState, CdnPool};
+use crate::time_utils::now_unix_f64;
 
 #[derive(Deserialize)]
 pub struct PayloadRestPath {
@@ -34,6 +36,9 @@ async fn serve_telethon(
     mut rest: String,
     is_admin: bool,
 ) -> Response {
+    let subject = telethon_ad_subject(payload);
+    let ads_enabled = !is_admin && state.config.show_ads_telethon && state.config.arolinks_api.is_some();
+    let mut completed_ad = false;
     // 0. Ad callback: <token>/<sig> — a valid, unexpired token proves the user
     //    went through the ad flow, so record the watch time and redirect to
     //    the clean link. An invalid/expired token-shaped segment is stripped
@@ -42,9 +47,13 @@ async fn serve_telethon(
         let seg = rest[..slash].to_string();
         if looks_like_ad_token(&seg) {
             let sig = rest[slash + 1..].to_string();
-            if verify_telethon_ad_token(&state.config.ad_secret, path, payload, &sig, &seg) {
-                telethon_update_ad_watch_time(state, payload).await;
-                return redirect_to(state, &format!("/t/{}/{}/{}", path, payload, sig));
+            if ads_enabled && verify_telethon_ad_token(&state.config.ad_secret, path, payload, &sig, &seg) {
+                if let Some(subject) = subject {
+                    if set_ad_watch_time(state, subject, now_unix_f64()).await {
+                        return redirect_to(state, &format!("/t/{}/{}/{}", path, payload, sig));
+                    }
+                }
+                completed_ad = true;
             }
             rest = sig;
         }
@@ -53,15 +62,14 @@ async fn serve_telethon(
 
     // 1. Per-user ad gate (independent LB_SHOW_ADS_TELETHON toggle from plgb's).
     //    Skipped for admin bypass links (/t/dl/a/..., /t/wt/a/...).
-    if !is_admin
-        && state.config.show_ads_telethon
-        && state.config.arolinks_api.is_some()
-        && telethon_should_show_ads(state, payload).await
-    {
-        if let Some(resp) = telethon_ad_redirect(state, headers, path, payload, &sig).await {
-            return resp;
+    if ads_enabled && !completed_ad {
+        if let Some(subject) = subject {
+            if telethon_should_show_ads(state, subject).await {
+                if let Some(resp) = telethon_ad_redirect(state, headers, path, payload, &sig).await {
+                    return resp;
+                }
+            }
         }
-        // Ad could not be built (no Host / shorten failed) → serve directly.
     }
 
     // 2. Redirect to the best telethon-plgb CDN.

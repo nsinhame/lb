@@ -1,6 +1,6 @@
 //! Per-user ad gating for plgb links (file collection → users collection).
 
-use mongodb::bson::doc;
+use mongodb::bson::{doc, Document};
 
 use crate::constants::{ACCOUNT_AGE_MIN_SECS, AD_INTERVAL_SECS, MIN_LINKS_FOR_ADS};
 use crate::mongo::bson_utils::{bson_to_f64, bson_to_i64};
@@ -15,7 +15,13 @@ pub async fn file_user_id(state: &AppState, hash: &str) -> Option<i64> {
         Ok(oid) => doc! { "_id": oid },
         Err(_) => doc! { "_id": hash },
     };
-    let file_doc = col.find_one(filter, None).await.ok()??;
+    let file_doc = match col.find_one(filter, None).await {
+        Ok(file) => file?,
+        Err(e) => {
+            tracing::warn!("PLGB file owner lookup failed: {}", e);
+            return None;
+        }
+    };
     bson_to_i64(file_doc.get("user_id"))
 }
 
@@ -97,60 +103,107 @@ pub async fn should_show_ads(state: &AppState, hash: &str) -> bool {
         return false;
     }
 
-    // Established user → apply the ad_watch_time gate.
-    match bson_to_f64(user_doc.get("ad_watch_time")) {
-        Some(t) => (now - t) > AD_INTERVAL_SECS,
-        None => true, // field absent → show ads
-    }
+    ad_is_due(state, AdSubject::Plgb(uid), now).await
 }
 
-/// Record that the user who owns `hash` just watched an ad (ad_watch_time = now).
-pub async fn update_ad_watch_time(state: &AppState, hash: &str) {
-    let Some(users) = state.mongo_users_col.as_ref() else {
-        return;
-    };
+pub async fn update_ad_watch_time(state: &AppState, hash: &str) -> bool {
     let Some(uid) = file_user_id(state, hash).await else {
-        return;
+        return false;
     };
-    let filter = doc! { "id": uid };
-    let update = doc! { "$set": { "ad_watch_time": now_unix_f64() } };
-    if let Err(e) = users.update_one(filter, update, None).await {
-        tracing::warn!("Failed to update ad_watch_time for user {}: {}", uid, e);
+    set_ad_watch_time(state, AdSubject::Plgb(uid), now_unix_f64()).await
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdSubject {
+    Plgb(i64),
+    Telethon { bot_id: i64, user_id: i64 },
+}
+
+impl AdSubject {
+    pub fn pool(self) -> CdnPool {
+        match self {
+            Self::Plgb(_) => CdnPool::Plgb,
+            Self::Telethon { .. } => CdnPool::Telethon,
+        }
+    }
+
+    pub fn user_id(self) -> i64 {
+        match self {
+            Self::Plgb(user_id) | Self::Telethon { user_id, .. } => user_id,
+        }
+    }
+
+    pub fn scope(self) -> String {
+        match self {
+            Self::Plgb(_) => "plgb".to_string(),
+            Self::Telethon { bot_id, .. } => format!("telethon:{}", bot_id),
+        }
+    }
+
+    pub fn filter(self) -> Document {
+        doc! { "_id": format!("{}:{}", self.scope(), self.user_id()) }
     }
 }
 
-/// Read a user's ad_watch_time by their pool-specific id field. Returns:
-///   Some(Some(t)) = user found with ad_watch_time,
-///   Some(None)    = user found without it, or user not found,
-///   None          = users collection unavailable / query failed.
-pub async fn user_ad_watch_time_by_id(state: &AppState, pool: CdnPool, user_id: i64) -> Option<Option<f64>> {
-    let users = pool.users_col(state)?;
-    let mut filter = mongodb::bson::Document::new();
-    filter.insert(pool.user_id_field(), user_id);
-    match users.find_one(filter, None).await {
-        Ok(Some(user_doc)) => Some(bson_to_f64(user_doc.get("ad_watch_time"))),
+pub async fn ad_is_due(state: &AppState, subject: AdSubject, now: f64) -> bool {
+    match user_ad_watch_time(state, subject).await {
+        Some(Some(time)) => now - time > AD_INTERVAL_SECS,
+        Some(None) => true,
+        None => false,
+    }
+}
+
+/// Outer None means storage is unavailable; inner None means no timer is stored.
+pub async fn user_ad_watch_time(state: &AppState, subject: AdSubject) -> Option<Option<f64>> {
+    let times = state.mongo_ad_times.as_ref()?;
+    match times.find_one(subject.filter(), None).await {
+        Ok(Some(timer)) => match bson_to_f64(timer.get("ad_watch_time")) {
+            Some(time) => Some(Some(time)),
+            None => {
+                tracing::warn!("Invalid ad timer for {:?}", subject);
+                None
+            }
+        },
         Ok(None) => Some(None),
         Err(e) => {
-            tracing::warn!("users lookup error for id {}: {}", user_id, e);
+            tracing::warn!("Ad timer lookup failed for {:?}: {}", subject, e);
             None
         }
     }
 }
 
-/// Set a user's ad_watch_time to an absolute value (upserts the user doc).
-pub async fn set_ad_watch_time(state: &AppState, pool: CdnPool, user_id: i64, value: f64) -> bool {
-    let Some(users) = pool.users_col(state) else {
+pub async fn set_ad_watch_time(state: &AppState, subject: AdSubject, value: f64) -> bool {
+    let Some(times) = state.mongo_ad_times.as_ref() else {
         return false;
     };
-    let mut filter = mongodb::bson::Document::new();
-    filter.insert(pool.user_id_field(), user_id);
-    let update = doc! { "$set": { "ad_watch_time": value } };
+    // Completing a link ad must not shorten previously banked time.
+    let update = doc! { "$max": { "ad_watch_time": value } };
     let opts = mongodb::options::UpdateOptions::builder().upsert(true).build();
-    match users.update_one(filter, update, opts).await {
+    match times.update_one(subject.filter(), update, opts).await {
         Ok(_) => true,
         Err(e) => {
-            tracing::warn!("Failed to set ad_watch_time for user {}: {}", user_id, e);
+            tracing::warn!("Failed to set ad timer for {:?}: {}", subject, e);
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timers_and_purchase_tokens_are_independent_per_bot() {
+        use crate::ads::tokens::{sign_purchase_token, verify_purchase_token};
+
+        let a = AdSubject::Telethon { bot_id: 1, user_id: 42 };
+        let b = AdSubject::Telethon { bot_id: 2, user_id: 42 };
+        let plgb = AdSubject::Plgb(42);
+        assert_ne!(a.filter(), b.filter());
+        assert_ne!(a.filter(), plgb.filter());
+        let token = sign_purchase_token("test", &a.scope(), a.user_id(), u64::MAX);
+        assert!(verify_purchase_token("test", &a.scope(), a.user_id(), &token));
+        assert!(!verify_purchase_token("test", &b.scope(), b.user_id(), &token));
+        assert!(!verify_purchase_token("test", &plgb.scope(), plgb.user_id(), &token));
     }
 }

@@ -7,6 +7,9 @@ use crate::state::AppState;
 
 pub async fn handle_special_redirect(state: &AppState, special_type: &str) -> Response {
     let tg = state.config.tg_redirect.clone();
+    if !state.config.show_ads_plgb {
+        return Redirect::to(&tg).into_response();
+    }
 
     match special_type {
         // zero_ad: no ads – go straight to the Telegram bot

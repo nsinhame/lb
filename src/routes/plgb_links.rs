@@ -70,6 +70,8 @@ async fn handle_link(
     is_admin: bool,
 ) -> Response {
     let ip = addr.ip().to_string();
+    let ads_enabled = !is_admin && state.config.show_ads_plgb && state.config.arolinks_api.is_some();
+    let mut completed_ad = false;
 
     // 0. Ad callback: the arolinks destination is /<kind>/<hash>/<token>/<filename>,
     //    where <token> is an HMAC signature only this server can produce. A valid,
@@ -82,9 +84,11 @@ async fn handle_link(
         let seg = filename[..slash].to_string();
         if looks_like_ad_token(&seg) {
             let rest = filename[slash + 1..].to_string();
-            if verify_ad_token(&state.config.ad_secret, kind, &hash, &rest, &seg) {
-                update_ad_watch_time(&state, &hash).await;
-                return redirect_to(&state, &format!("/{}/{}/{}", kind.path(), hash, rest));
+            if ads_enabled && verify_ad_token(&state.config.ad_secret, kind, &hash, &rest, &seg) {
+                if update_ad_watch_time(&state, &hash).await {
+                    return redirect_to(&state, &format!("/{}/{}/{}", kind.path(), hash, rest));
+                }
+                completed_ad = true;
             }
             filename = rest;
         }
@@ -105,10 +109,7 @@ async fn handle_link(
     // 3. Per-user ad gate. Skipped when ads are disabled for plgb
     //    (LB_SHOW_ADS_PLGB), arolinks is not configured, or the link is an
     //    admin bypass link (/dl/a/..., /watch/a/...).
-    if !is_admin
-        && state.config.show_ads_plgb
-        && state.config.arolinks_api.is_some()
-        && should_show_ads(&state, &hash).await
+    if ads_enabled && !completed_ad && should_show_ads(&state, &hash).await
     {
         if let Some(resp) = ad_redirect(&state, &headers, kind, &hash, &filename).await {
             return resp;

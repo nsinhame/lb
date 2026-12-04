@@ -1,0 +1,65 @@
+diff --git a/tgfs/utils/utils.py b/tgfs/utils/utils.py
+--- a/tgfs/utils/utils.py
++++ b/tgfs/utils/utils.py
+@@ -178,3 +178,3 @@
+-    token = make_token(user_id, file.id, file.cluster)
+     bot_id = getattr(tg_client, "tgfs_bot_id", None)
++    token = make_token(user_id, file.id, file.cluster, bot_id=bot_id)
+     bot_username = getattr(tg_client, "tgfs_username", None)
+@@ -460,3 +460,5 @@
+-def make_token(user_id: int, file_id: int, cluster: int = 0) -> str:
++def make_token(user_id: int, file_id: int, cluster: int = 0, *, bot_id: Optional[int] = None) -> str:
+     payload = struct.pack(">QQB", user_id, file_id, cluster)
++    if bot_id is not None:
++        payload += struct.pack(">Q", bot_id)
+     sig = hmac.new(Config.SECRET, payload, hashlib.sha256).digest()
+diff --git a/tgfs/plugins/files.py b/tgfs/plugins/files.py
+--- a/tgfs/plugins/files.py
++++ b/tgfs/plugins/files.py
+@@ -98,2 +98,2 @@
+-    token = make_token(msg.sender_id, file_info.id, file_info.cluster)
++    token = make_token(msg.sender_id, file_info.id, file_info.cluster, bot_id=tg_client.tgfs_bot_id)
+     url = f"{Config.PUBLIC_URL}/dl/{token}"
+@@ -223,2 +223,2 @@
+-            token = make_token(user_id, file_info.id, file_info.cluster)
++            token = make_token(user_id, file_info.id, file_info.cluster, bot_id=tg_client.tgfs_bot_id)
+             url = f"{Config.PUBLIC_URL}/dl/{token}"
+diff --git a/tgfs/plugins/callback.py b/tgfs/plugins/callback.py
+--- a/tgfs/plugins/callback.py
++++ b/tgfs/plugins/callback.py
+@@ -193,2 +193,2 @@
+-    token = make_token(user_id, file_info.id)
++    token = make_token(user_id, file_info.id, file_info.cluster, bot_id=evt.client.tgfs_bot_id)
+     url = f"{Config.PUBLIC_URL}/dl/{token}"
+diff --git a/tgfs/plugins/search.py b/tgfs/plugins/search.py
+--- a/tgfs/plugins/search.py
++++ b/tgfs/plugins/search.py
+@@ -208,2 +208,2 @@
+-    token = make_token(owner_id, file_info.id, file_info.cluster)
++    token = make_token(owner_id, file_info.id, file_info.cluster, bot_id=evt.client.tgfs_bot_id)
+     url = f"{Config.PUBLIC_URL}/dl/{token}"
+diff --git a/tgfs/utils/types.py b/tgfs/utils/types.py
+--- a/tgfs/utils/types.py
++++ b/tgfs/utils/types.py
+@@ -103,2 +103,3 @@
+     created_at: Optional[datetime.datetime]
+     files: Optional[list[int]] = None
++    bot_id: Optional[int] = None
+diff --git a/tgfs/database/mongodb/group.py b/tgfs/database/mongodb/group.py
+--- a/tgfs/database/mongodb/group.py
++++ b/tgfs/database/mongodb/group.py
+@@ -127,2 +127,3 @@
+-            files=files
++            files=files,
++            bot_id=doc.get("bot_id"),
+         )
+diff --git a/tgfs/routes.py b/tgfs/routes.py
+--- a/tgfs/routes.py
++++ b/tgfs/routes.py
+@@ -106,2 +106,5 @@
+-    resp = "".join(f"{Config.PUBLIC_URL}/dl/{make_token(user_id, file_id)}\n" for file_id in group.files)
++    resp = "".join(
++        f"{Config.PUBLIC_URL}/dl/{make_token(user_id, file_id, bot_id=group.bot_id)}\n"
++        for file_id in group.files
++    )
+     return web.Response(status=200, text=resp)

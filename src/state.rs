@@ -116,35 +116,6 @@ impl CdnPool {
             CdnPool::Telethon => "load",
         }
     }
-    /// This pool's ad-gating "users" collection (None if not configured).
-    pub fn users_col(self, state: &AppState) -> Option<&mongodb::Collection<mongodb::bson::Document>> {
-        match self {
-            CdnPool::Plgb => state.mongo_users_col.as_ref(),
-            CdnPool::Telethon => state.mongo_users_col_telethon.as_ref(),
-        }
-    }
-    /// Field name holding the user id on that pool's users collection.
-    pub fn user_id_field(self) -> &'static str {
-        match self {
-            CdnPool::Plgb => "id",
-            CdnPool::Telethon => "_id",
-        }
-    }
-    /// Short tag mixed into signed /ad-tokens so a token issued for one pool
-    /// can never be replayed against the other pool's (unrelated) user ids.
-    pub fn tag(self) -> &'static str {
-        match self {
-            CdnPool::Plgb => "plgb",
-            CdnPool::Telethon => "telethon",
-        }
-    }
-    /// Route prefix for this pool's /ad-tokens purchase flow.
-    pub fn route_prefix(self) -> &'static str {
-        match self {
-            CdnPool::Plgb => "",
-            CdnPool::Telethon => "/t",
-        }
-    }
     /// Whether ad monetization is globally enabled for this pool
     /// (LB_SHOW_ADS_PLGB / LB_SHOW_ADS_TELETHON).
     pub fn show_ads(self, state: &AppState) -> bool {
@@ -166,16 +137,16 @@ pub struct AppState {
     /// `special_type` for some files and the owner `user_id` used for ad gating.
     /// (None if MONGO_URL not set)
     pub mongo_col: Option<mongodb::Collection<mongodb::bson::Document>>,
-    /// MongoDB collection for plgb CDN registry persistence (None if MONGO_URL not set)
+    /// Dedicated LB MongoDB collection for PLGB CDN registry persistence.
     pub mongo_cdn_col: Option<mongodb::Collection<mongodb::bson::Document>>,
-    /// MongoDB collection for telethon-plgb CDN registry persistence (None if MONGO_URL not set)
+    /// Dedicated LB MongoDB collection for Telethon CDN registry persistence.
     pub mongo_cdn_col_telethon: Option<mongodb::Collection<mongodb::bson::Document>>,
-    /// MongoDB "users" collection: docs keyed by `id` (= file's `user_id`) and
-    /// holding `ad_watch_time`. (None if MONGO_URL not set)
+    /// Dedicated LB MongoDB collection for both pools' ad timers.
+    pub mongo_ad_times: Option<mongodb::Collection<mongodb::bson::Document>>,
+    /// PLGB's own "users" collection: docs keyed by `id` for eligibility.
     pub mongo_users_col: Option<mongodb::Collection<mongodb::bson::Document>>,
     /// telethon-plgb's own primary-DB "users" collection: docs keyed by `_id`
-    /// (= user_id), holding `join_date`/`plan`/`uf_clusters` plus the
-    /// LB-managed `ad_watch_time`. (None if LB_MONGO_TELETHON_URI not set)
+    /// (= user_id), holding `join_date`/`plan`/`uf_clusters`.
     pub mongo_users_col_telethon: Option<mongodb::Collection<mongodb::bson::Document>>,
     /// telethon-plgb's sharded "user_files" collections, one per configured
     /// LB_MONGO_TELETHON_INDEX_URI[N] (index = cluster number, mirroring
