@@ -14,7 +14,7 @@ Both Python projects live in this repo only as reference implementations for the
 - **Load-balanced CDN routing** — picks the CDN with the lowest reported load (±1 tie-break, random), deduplicated by resolved IP so multi-hostname CDNs on the same box aren't double-counted.
 - **Background health checks** — polls every registered CDN on a timer, auto-purges CDNs that fail health checks `fail_threshold` times in a row, and persists the registry in MongoDB so it survives restarts across instances.
 - **Streaming reverse proxy for `/watch`** — buffers and rewrites the HTML watch page (video `src` injection) from the chosen plgb CDN; everything else (downloads, telethon links) is a plain redirect.
-- **Ad monetization (optional)** — per-user gating via Arolinks: "established" users (30+ day old account, 30+ generated files) are shown a friendly interstitial + shortened ad link every 36h; special-cased hashes get forced `zero_ad`/`one_ad`/`two_ad` flows; users can also pre-watch ads via `/ad-tokens` to bank ad-free time (+12h/ad, capped ~1 day ahead). All ad-callback links are HMAC-signed and expire after 1 hour.
+- **Ad monetization (optional)** — regular Arolinks ads use configurable eligibility and cooldowns; PLGB special hashes can use `zero_ad`/`one_ad`/`two_ad` flows. Users can pre-watch ads to bank time, independently per bot in Telethon. Ad callbacks are HMAC-signed and expire after 1 hour.
 - **Referer blocking & per-IP rate limiting** (plgb only).
 - **Admin dashboard** at `/nitai` — live CDN status/load table for both pools, admin-key gated.
 - **Per-pool master switches** — each pool's routes, poller and ad monetization can be independently disabled via env vars.
@@ -107,7 +107,22 @@ These settings apply when a regular download or watch link is opened. Set them i
 | `LB_AD_MIN_LINKS_PLGB` | `LB_AD_MIN_LINKS_TELETHON` | `30` | Minimum generated links. Telethon counts links on the originating bot only. |
 | `LB_AD_INTERVAL_HOURS_PLGB` | `LB_AD_INTERVAL_HOURS_TELETHON` | `36` | Hours before an eligible user is shown another ad. Telethon tracks this independently per bot. |
 
-Use non-negative whole numbers. Set a minimum to `0` to skip that requirement, or the interval to `0` for no cooldown (banked ad-free time still applies). These settings do not change the Plus bypass, PLGB's special-hash and referer rules, or the amount of time granted by pre-watching an ad.
+Use non-negative whole numbers. Set a minimum to `0` to skip that requirement, or the interval to `0` for no cooldown (banked ad-free time still applies). These settings do not change the Plus bypass or PLGB's special-hash and referer rules.
+
+### Ad bank
+
+Set these on the **Koyeb load balancer** and redeploy. The `/ad-tokens/` route uses PLGB settings and stores credit per user. The `/t/ad-tokens/` route uses Telethon settings and stores credit per bot/user pair.
+
+| PLGB | Telethon | Default | Meaning |
+|---|---|---:|---|
+| `LB_AD_BANK_MAX_ADS_PLGB` | `LB_AD_BANK_MAX_ADS_TELETHON` | `2` | Number of ads a user can bank back-to-back from an empty balance. |
+| `LB_AD_BANK_HOURS_PER_AD_PLGB` | `LB_AD_BANK_HOURS_PER_AD_TELETHON` | `12` | Hours credited per completed ad. |
+
+These replace the unsuffixed `LB_AD_BANK_MAX_ADS` and `LB_AD_BANK_HOURS_PER_AD` settings. If you set custom values before, copy them to the appropriate per-pool variables.
+
+Both values must be positive whole numbers. The bank holds at most `MAX_ADS × HOURS_PER_AD` hours (24 by default). Another ad is offered only when a full credit fits. If you lower the cap, existing credit isn't removed; users can bank more once it has counted down far enough. Refreshing or reusing a callback won't add credit again. The banked time is separate from the normal download/watch cooldown.
+
+In either bot, users can send `/adtokens`. Deploy the updated TGFS bot with `PUBLIC_URL` set to the load balancer's Telethon base, for example `https://lb.example.com/t`, so the command opens the bank for that bot.
 
 ### CDN seeding
 

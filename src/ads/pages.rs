@@ -57,27 +57,49 @@ fn message_page(emoji: &str, title: &str, message: &str, accent: &str) -> Respon
     Html(html).into_response()
 }
 
-pub fn ad_token_active_page(remaining: f64) -> Response {
+pub fn ad_token_active_page(remaining: f64, until_next_ad: f64) -> Response {
     message_page(
         "\u{2705}",
         "You're already covered",
         &format!(
-            "You already have an active ad-free token. No ads will be shown for about {}.",
-            human_duration(remaining)
+            "You have about {} banked. You can bank more time in about {}.",
+            human_duration(remaining),
+            human_duration(until_next_ad)
         ),
         "#68d391",
     )
 }
 
-pub fn ad_token_incremented_page(remaining: f64) -> Response {
+fn ad_bank_entry_link(url: &str, label: &str) -> String {
+    format!(
+        r#"<br><br><a style="color:#63b3ed" href="{}">{label}</a>"#,
+        html_attr_escape(url)
+    )
+}
+
+pub fn ad_token_incremented_page(remaining: f64, credit: f64, next_ad: Option<&str>) -> Response {
+    let next = next_ad.map(|url| ad_bank_entry_link(url, "Watch another ad")).unwrap_or_default();
     message_page(
         "\u{1F389}",
         "Ad-free time extended",
         &format!(
-            "Your ad-free token was extended by 12 hours. You now have about {} of ad-free access.",
-            human_duration(remaining)
+            "You earned {} of ad-free time. You now have about {} banked.{next}",
+            human_duration(credit),
+            human_duration(remaining),
         ),
         "#63b3ed",
+    )
+}
+
+pub fn ad_token_retry_page(entry: &str) -> Response {
+    message_page(
+        "\u{2139}",
+        "This ad can no longer be credited",
+        &format!(
+            "The link expired, was already used, or was replaced by another completed ad.{}",
+            ad_bank_entry_link(entry, "Open the ad bank")
+        ),
+        "#f6ad55",
     )
 }
 

@@ -12,7 +12,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
-use crate::config::Config;
+use crate::config::{AdBankPolicy, Config};
 
 // ============================================================
 // CDN METADATA (stored as JSON in LMDB)
@@ -122,6 +122,13 @@ impl CdnPool {
         match self {
             CdnPool::Plgb => state.config.show_ads_plgb,
             CdnPool::Telethon => state.config.show_ads_telethon,
+        }
+    }
+
+    pub fn ad_bank_policy(self, config: &Config) -> &AdBankPolicy {
+        match self {
+            CdnPool::Plgb => &config.ad_bank_plgb,
+            CdnPool::Telethon => &config.ad_bank_telethon,
         }
     }
 }

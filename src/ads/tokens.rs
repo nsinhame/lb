@@ -78,23 +78,22 @@ pub fn verify_ad_token(secret: &str, kind: LinkKind, hash: &str, filename: &str,
     }
 }
 
-/// Canonical string for the /ad-tokens purchase callback (binds pool + user id
-/// so a token issued for one pool can't be replayed against the other).
-fn purchase_canonical(pool_tag: &str, user_id: i64, exp: u64) -> String {
-    format!("ad-tokens:{}:{}:{}", pool_tag, user_id, exp)
+fn purchase_canonical(scope: &str, user_id: i64, code: &str, revision: i64, exp: u64) -> String {
+    format!("ad-bank:v1:{scope}:{user_id}:{code}:{revision}:{exp}")
 }
 
-/// Produce a tamper-proof /ad-tokens callback token bound to `pool_tag`+`user_id`.
-pub fn sign_purchase_token(secret: &str, pool_tag: &str, user_id: i64, exp: u64) -> String {
-    format!("{}-{}", exp, hmac_hex(secret, &purchase_canonical(pool_tag, user_id, exp)))
+pub fn sign_purchase_token(secret: &str, scope: &str, user_id: i64, code: &str, revision: i64, exp: u64) -> String {
+    let sig = hmac_hex(secret, &purchase_canonical(scope, user_id, code, revision, exp));
+    format!("{revision}.{exp}-{sig}")
 }
 
-/// Verify an /ad-tokens callback token (signature match + not expired).
-pub fn verify_purchase_token(secret: &str, pool_tag: &str, user_id: i64, token: &str) -> bool {
-    match parse_signed_token(token) {
-        Some((exp, sig_hex)) => hmac_verify(secret, &purchase_canonical(pool_tag, user_id, exp), sig_hex),
-        None => false,
-    }
+/// Return the signed bank revision for an unexpired callback.
+pub fn verify_purchase_token(secret: &str, scope: &str, user_id: i64, code: &str, token: &str) -> Option<i64> {
+    let (revision, signed) = token.split_once('.')?;
+    let revision = revision.parse::<i64>().ok()?;
+    let (exp, sig) = parse_signed_token(signed)?;
+    hmac_verify(secret, &purchase_canonical(scope, user_id, code, revision, exp), sig)
+        .then_some(revision)
 }
 
 /// Canonical string for the telethon /t/dl|/t/wt ad-callback signature: binds

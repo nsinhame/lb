@@ -7,12 +7,12 @@ use axum::response::Response;
 use crate::ads::arolinks::{arolinks_shorten, public_base_url};
 use crate::ads::pages::{
     ad_interstitial_page, ad_token_active_page, ad_token_ads_off_page, ad_token_incremented_page,
-    ad_token_invalid_page, ad_token_unavailable_page,
+    ad_token_invalid_page, ad_token_retry_page, ad_token_unavailable_page, human_duration,
 };
 use crate::ads::tokens::{sign_purchase_token, verify_purchase_token};
-use crate::constants::{AD_TOKEN_TTL_SECS, ONE_DAY_SECS, TWELVE_HOURS_SECS};
-use crate::http_utils::redirect_to;
-use crate::mongo::ad_gating::{set_ad_watch_time, user_ad_watch_time, AdSubject};
+use crate::constants::AD_TOKEN_TTL_SECS;
+use crate::mongo::ad_bank::{credit_bank, open_bank};
+use crate::mongo::ad_gating::AdSubject;
 use crate::state::AppState;
 use crate::time_utils::{now_unix, now_unix_f64};
 
@@ -23,9 +23,13 @@ fn entry_path(subject: AdSubject, rand: &str) -> String {
     }
 }
 
-async fn show_purchase_ad(state: &AppState, headers: &HeaderMap, subject: AdSubject, rand: &str) -> Response {
+fn valid_code(code: &str) -> bool {
+    !code.is_empty() && code.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+
+async fn show_purchase_ad(state: &AppState, headers: &HeaderMap, subject: AdSubject, rand: &str, revision: i64) -> Response {
     let exp = now_unix() + AD_TOKEN_TTL_SECS;
-    let token = sign_purchase_token(&state.config.ad_secret, &subject.scope(), subject.user_id(), exp);
+    let token = sign_purchase_token(&state.config.ad_secret, &subject.scope(), subject.user_id(), rand, revision, exp);
     let callback_path = format!("{}/{}", entry_path(subject, rand), token);
 
     if let Some(api) = state.config.arolinks_api.as_ref() {
@@ -41,7 +45,10 @@ async fn show_purchase_ad(state: &AppState, headers: &HeaderMap, subject: AdSubj
             {
                 return ad_interstitial_page(
                     &short,
-                    "your ad-free time will be extended by 12 hours",
+                    &format!(
+                        "your ad-free time will be extended by {}",
+                        human_duration(subject.pool().ad_bank_policy(&state.config).credit_secs()),
+                    ),
                 );
             }
         }
@@ -51,17 +58,25 @@ async fn show_purchase_ad(state: &AppState, headers: &HeaderMap, subject: AdSubj
 }
 
 async fn ad_tokens_entry_generic(state: AppState, subject: AdSubject, rand: String, headers: HeaderMap) -> Response {
+    if !valid_code(&rand) {
+        return ad_token_invalid_page();
+    }
     if !subject.pool().show_ads(&state) {
         return ad_token_ads_off_page();
     }
+    let bank = match open_bank(&state, subject).await {
+        Ok(bank) => bank,
+        Err(e) => {
+            tracing::warn!("Could not open ad bank for {:?}: {}", subject, e);
+            return ad_token_unavailable_page();
+        }
+    };
     let now = now_unix_f64();
-    match user_ad_watch_time(&state, subject).await {
-        // Banked more than a day ahead already → no ad, just inform the user.
-        Some(Some(awt)) if awt - now > ONE_DAY_SECS => ad_token_active_page(awt - now),
-        // Eligible (awt in the past, within a day, missing, or user not found) → show ad.
-        Some(_) => show_purchase_ad(&state, &headers, subject, &rand).await,
-        None => ad_token_unavailable_page(),
+    let cutoff = subject.pool().ad_bank_policy(&state.config).latest_watch_time_for_credit(now);
+    if bank.watch_time > cutoff {
+        return ad_token_active_page(bank.watch_time - now, bank.watch_time - cutoff);
     }
+    show_purchase_ad(&state, &headers, subject, &rand, bank.revision).await
 }
 
 pub async fn ad_tokens_entry(
@@ -87,30 +102,28 @@ pub async fn t_ad_tokens_entry(
 }
 
 async fn ad_tokens_callback_generic(state: AppState, subject: AdSubject, rand: String, token: String) -> Response {
+    if !valid_code(&rand) {
+        return ad_token_invalid_page();
+    }
     if !subject.pool().show_ads(&state) {
         return ad_token_ads_off_page();
     }
-    if !verify_purchase_token(&state.config.ad_secret, &subject.scope(), subject.user_id(), &token) {
-        // Stale / tampered → restart the flow so a fresh ad is watched.
-        return redirect_to(&state, &entry_path(subject, &rand));
-    }
+    let path = entry_path(subject, &rand);
+    let Some(revision) = verify_purchase_token(&state.config.ad_secret, &subject.scope(), subject.user_id(), &rand, &token) else {
+        return ad_token_retry_page(&path);
+    };
     let now = now_unix_f64();
-    match user_ad_watch_time(&state, subject).await {
-        // Re-check the cap so a replayed callback can't push beyond ~1 day ahead.
-        Some(Some(awt)) if awt - now > ONE_DAY_SECS => ad_token_active_page(awt - now),
-        Some(existing) => {
-            // Extend from whichever is later: the stored ad_watch_time or now. This
-            // guarantees each ad adds usable time even if awt was in the past, so the
-            // token can never get "stuck" behind the current time.
-            let base = existing.unwrap_or(now).max(now);
-            let new_awt = base + TWELVE_HOURS_SECS;
-            if set_ad_watch_time(&state, subject, new_awt).await {
-                ad_token_incremented_page(new_awt - now)
-            } else {
-                ad_token_unavailable_page()
-            }
+    let policy = subject.pool().ad_bank_policy(&state.config);
+    match credit_bank(&state, subject, revision, now).await {
+        Ok(Some(bank)) => {
+            let next = (bank.watch_time <= policy.latest_watch_time_for_credit(now)).then_some(path.as_str());
+            ad_token_incremented_page(bank.watch_time - now, policy.credit_secs(), next)
         }
-        None => ad_token_unavailable_page(),
+        Ok(None) => ad_token_retry_page(&path),
+        Err(e) => {
+            tracing::warn!("Could not credit ad bank for {:?}: {}", subject, e);
+            ad_token_unavailable_page()
+        }
     }
 }
 

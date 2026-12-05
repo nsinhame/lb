@@ -199,9 +199,12 @@ mod tests {
         let plgb = AdSubject::Plgb(42);
         assert_ne!(a.filter(), b.filter());
         assert_ne!(a.filter(), plgb.filter());
-        let token = sign_purchase_token("test", &a.scope(), a.user_id(), u64::MAX);
-        assert!(verify_purchase_token("test", &a.scope(), a.user_id(), &token));
-        assert!(!verify_purchase_token("test", &b.scope(), b.user_id(), &token));
-        assert!(!verify_purchase_token("test", &plgb.scope(), plgb.user_id(), &token));
+        let token = sign_purchase_token("test", &a.scope(), a.user_id(), "abcd", 2, u64::MAX);
+        assert_eq!(verify_purchase_token("test", &a.scope(), a.user_id(), "abcd", &token), Some(2));
+        assert_eq!(verify_purchase_token("test", &b.scope(), b.user_id(), "abcd", &token), None);
+        assert_eq!(verify_purchase_token("test", &plgb.scope(), plgb.user_id(), "abcd", &token), None);
+        assert_eq!(verify_purchase_token("test", &a.scope(), a.user_id(), "efgh", &token), None);
+        let tampered = token.replacen("2.", "3.", 1);
+        assert_eq!(verify_purchase_token("test", &a.scope(), a.user_id(), "abcd", &tampered), None);
     }
 }

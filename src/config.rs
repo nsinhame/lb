@@ -33,6 +33,44 @@ impl AdPolicy {
     }
 }
 
+pub struct AdBankPolicy {
+    pub hours_per_ad: u32,
+    pub max_ads: u32,
+}
+
+impl AdBankPolicy {
+    fn from_env(pool: &str) -> Result<Self> {
+        let read = |setting, default| {
+            let name = format!("LB_AD_BANK_{setting}_{pool}");
+            match std::env::var(&name) {
+                Ok(value) => value
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .with_context(|| format!("{name} must be a positive whole number")),
+                Err(std::env::VarError::NotPresent) => Ok(default),
+                Err(err) => Err(err).with_context(|| format!("Reading {name}")),
+            }
+        };
+        let hours_per_ad: u32 = read("HOURS_PER_AD", 12)?;
+        let max_ads = read("MAX_ADS", 2)?;
+        hours_per_ad
+            .checked_mul(max_ads)
+            .and_then(|hours| hours.checked_mul(3_600))
+            .with_context(|| format!("LB_AD_BANK_HOURS_PER_AD_{pool} × LB_AD_BANK_MAX_ADS_{pool} exceeds the supported duration"))?;
+        Ok(Self { hours_per_ad, max_ads })
+    }
+
+    pub fn credit_secs(&self) -> f64 {
+        f64::from(self.hours_per_ad) * 3_600.0
+    }
+
+    pub fn latest_watch_time_for_credit(&self, now: f64) -> f64 {
+        now + self.credit_secs() * f64::from(self.max_ads - 1)
+    }
+}
+
 pub struct Config {
     pub arolinks_api: Option<String>,
     pub arolinks_endpoint: String,
@@ -45,6 +83,8 @@ pub struct Config {
     pub show_ads_telethon: bool,
     pub ad_policy_plgb: AdPolicy,
     pub ad_policy_telethon: AdPolicy,
+    pub ad_bank_plgb: AdBankPolicy,
+    pub ad_bank_telethon: AdBankPolicy,
     pub tg_redirect: String,
     /// Master switch for the plgb CDN pool/routes (LB_ENABLE_PLGB; default on).
     pub enable_plgb: bool,
@@ -109,6 +149,8 @@ impl Config {
             show_ads_telethon,
             ad_policy_plgb: AdPolicy::from_env("PLGB")?,
             ad_policy_telethon: AdPolicy::from_env("TELETHON")?,
+            ad_bank_plgb: AdBankPolicy::from_env("PLGB")?,
+            ad_bank_telethon: AdBankPolicy::from_env("TELETHON")?,
             tg_redirect: std::env::var("REDIRECT_TO").unwrap_or_default(),
             enable_plgb,
             enable_telethon,
@@ -158,4 +200,27 @@ pub fn numbered_env_values(prefix: &str) -> Vec<String> {
     let mut result: Vec<String> = bare.into_iter().collect();
     result.extend(numbered.into_iter().map(|(_, v)| v));
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AdBankPolicy;
+
+    #[test]
+    fn ad_bank_leaves_room_for_full_credits_and_reopens_after_time_passes() {
+        let policy = AdBankPolicy { hours_per_ad: 5, max_ads: 3 };
+        let now = 1_000_000.0;
+        let mut watch_time = now;
+        for _ in 0..3 {
+            assert!(watch_time <= policy.latest_watch_time_for_credit(now));
+            watch_time += policy.credit_secs();
+        }
+        assert_eq!(watch_time, now + 15.0 * 3_600.0);
+        assert!(watch_time > policy.latest_watch_time_for_credit(now + 5.0 * 3_600.0 - 1.0));
+        assert!(watch_time <= policy.latest_watch_time_for_credit(now + 5.0 * 3_600.0));
+
+        let lowered_cap = AdBankPolicy { hours_per_ad: 5, max_ads: 1 };
+        assert!(watch_time > lowered_cap.latest_watch_time_for_credit(watch_time - 1.0));
+        assert_eq!(watch_time, lowered_cap.latest_watch_time_for_credit(watch_time));
+    }
 }
