@@ -106,8 +106,8 @@ async fn main() -> anyhow::Result<()> {
             tracing::warn!("LB_ENABLE_TELETHON is false - telethon-plgb CDN pool/routes disabled");
         }
     }
-    if config.arolinks_api.is_none() {
-        tracing::warn!("AROLINKS_API_TOKEN not set – one_ad and two_ad will fall back to direct Telegram redirect");
+    if !ads::providers::any_enabled(&config) {
+        tracing::warn!("No ad provider configured - forced ad redirects will go straight to Telegram");
     }
     if std::env::var("LB_AD_SECRET").ok().filter(|s| !s.is_empty()).is_none() {
         tracing::warn!("LB_AD_SECRET not set – signing ad-callback tokens with LB_ADMIN_KEY (set LB_AD_SECRET for key separation)");
@@ -300,6 +300,7 @@ async fn main() -> anyhow::Result<()> {
     if state.config.enable_plgb {
         app = app
             .route("/add_cdn", post(add_cdn))
+            .route("/ad-special/:user_id/:remaining/:token", get(ads::special_redirect::special_ad_callback))
             .route("/dl/:hash/*filename", get(dl))
             .route("/watch/:hash/*filename", get(watch))
             // Admin bypass: /dl/a/... and /watch/a/... skip arolinks ad gating.

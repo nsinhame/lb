@@ -10,11 +10,11 @@ use axum::response::{IntoResponse, Json, Response};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::ads::arolinks::telethon_ad_redirect;
-use crate::ads::tokens::{looks_like_ad_token, verify_telethon_ad_token};
+use crate::ads::providers::{any_enabled, tracked_ad};
+use crate::ads::tokens::{looks_like_ad_token, verify_provider_token};
 use crate::cdn_selection::get_best_cdn;
 use crate::http_utils::redirect_to;
-use crate::mongo::ad_gating::set_ad_watch_time;
+use crate::mongo::ad_bank::{record_completion, AdCompletion};
 use crate::mongo::ad_gating_telethon::{telethon_ad_subject, telethon_should_show_ads};
 use crate::state::{AppState, CdnPool};
 use crate::time_utils::now_unix_f64;
@@ -37,7 +37,7 @@ async fn serve_telethon(
     is_admin: bool,
 ) -> Response {
     let subject = telethon_ad_subject(payload);
-    let ads_enabled = !is_admin && state.config.show_ads_telethon && state.config.arolinks_api.is_some();
+    let ads_enabled = !is_admin && state.config.show_ads_telethon && any_enabled(&state.config);
     let mut completed_ad = false;
     // 0. Ad callback: <token>/<sig> — a valid, unexpired token proves the user
     //    went through the ad flow, so record the watch time and redirect to
@@ -48,15 +48,19 @@ async fn serve_telethon(
         let seg = rest[..slash].to_string();
         if looks_like_ad_token(&seg) {
             let sig = rest[slash + 1..].to_string();
-            if ads_enabled && verify_telethon_ad_token(&state.config.ad_secret, path, payload, &sig, &seg) {
-                if let Some(subject) = subject {
-                    if set_ad_watch_time(state, subject, now_unix_f64()).await
-                        && state.config.ad_policy_telethon.interval_secs > 0.0
-                    {
-                        return redirect_to(state, &format!("/t/{}/{}/{}", path, payload, sig));
+            if let Some(subject) = subject.filter(|_| ads_enabled) {
+                let context = format!("/t/{path}/{payload}/{sig}");
+                if let Some((provider, revision)) = verify_provider_token(&state.config.ad_secret, subject, &context, &seg) {
+                    let result = record_completion(state, subject, revision, provider, now_unix_f64(), AdCompletion::Link).await;
+                    match result {
+                        Ok(Some(_)) if state.config.ad_policy_telethon.interval_secs > 0.0 => {
+                            return redirect_to(state, &context);
+                        }
+                        Err(e) => tracing::warn!("Could not record Telethon ad completion: {}", e),
+                        _ => {}
                     }
+                    completed_ad = true;
                 }
-                completed_ad = true;
             }
             rest = sig;
         }
@@ -68,7 +72,12 @@ async fn serve_telethon(
     if ads_enabled && !completed_ad {
         if let Some(subject) = subject {
             if telethon_should_show_ads(state, subject).await {
-                if let Some(resp) = telethon_ad_redirect(state, headers, path, payload, &sig).await {
+                let context = format!("/t/{path}/{payload}/{sig}");
+                let action = if path == "dl" { "your download will start" } else { "your video will start playing" };
+                if let Some(resp) = tracked_ad(
+                    state, headers, subject, &context,
+                    |token| format!("/t/{path}/{payload}/{token}/{sig}"), action,
+                ).await {
                     return resp;
                 }
             }

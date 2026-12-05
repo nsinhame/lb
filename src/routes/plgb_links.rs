@@ -9,17 +9,19 @@ use axum::response::{IntoResponse, Json, Response};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::ads::arolinks::ad_redirect;
+use crate::ads::providers::{any_enabled, tracked_ad};
 use crate::ads::special_redirect::handle_special_redirect;
-use crate::ads::tokens::{looks_like_ad_token, verify_ad_token};
+use crate::ads::tokens::{looks_like_ad_token, verify_provider_token};
 use crate::cdn_selection::get_best_cdn;
 use crate::http_utils::redirect_to;
 use crate::link_kind::LinkKind;
-use crate::mongo::ad_gating::{should_show_ads, update_ad_watch_time};
+use crate::mongo::ad_bank::{record_completion, AdCompletion};
+use crate::mongo::ad_gating::{file_user_id, should_show_ads, AdSubject};
 use crate::proxy::stream_upstream;
 use crate::rate_limiter::record_ip;
 use crate::state::{AppState, CdnPool};
 use crate::trusted_hosts::referer_blocked;
+use crate::time_utils::now_unix_f64;
 
 #[derive(Deserialize)]
 pub struct HashFilePath {
@@ -70,53 +72,59 @@ async fn handle_link(
     is_admin: bool,
 ) -> Response {
     let ip = addr.ip().to_string();
-    let ads_enabled = !is_admin && state.config.show_ads_plgb && state.config.arolinks_api.is_some();
+    let ads_enabled = !is_admin && state.config.show_ads_plgb && any_enabled(&state.config);
+    let uid = if ads_enabled { file_user_id(&state, &hash).await } else { None };
     let mut completed_ad = false;
 
-    // 0. Ad callback: the arolinks destination is /<kind>/<hash>/<token>/<filename>,
-    //    where <token> is an HMAC signature only this server can produce. A valid,
-    //    unexpired token proves the user really went through the ad flow, so we
-    //    record the watch time and redirect to the real link when there is a
-    //    cooldown. With no cooldown, serve this request without re-gating. A
-    //    token-shaped but invalid/expired segment is stripped so the request
-    //    re-gates (shows a fresh ad) instead of leaking it into the CDN path.
+    // A verified callback serves the clean CDN path without rechecking the
+    // provider's referrer or showing another ad.
     if let Some(slash) = filename.find('/') {
         let seg = filename[..slash].to_string();
         if looks_like_ad_token(&seg) {
             let rest = filename[slash + 1..].to_string();
-            if ads_enabled && verify_ad_token(&state.config.ad_secret, kind, &hash, &rest, &seg) {
-                if update_ad_watch_time(&state, &hash).await
-                    && state.config.ad_policy_plgb.interval_secs > 0.0
-                {
-                    return redirect_to(&state, &format!("/{}/{}/{}", kind.path(), hash, rest));
+            if let Some(uid) = uid {
+                let subject = AdSubject::Plgb(uid);
+                let context = format!("/{}/{}/{}", kind.path(), hash, rest);
+                if let Some((provider, revision)) = verify_provider_token(&state.config.ad_secret, subject, &context, &seg) {
+                    if let Err(e) = record_completion(&state, subject, revision, provider, now_unix_f64(), AdCompletion::Link).await {
+                        tracing::warn!("Could not record PLGB ad completion: {}", e);
+                    }
+                    completed_ad = true;
                 }
-                completed_ad = true;
             }
             filename = rest;
         }
     }
 
     // 1. Special hash → forced ad flow. Admin bypass links skip this.
-    if !is_admin {
+    if !is_admin && !completed_ad {
         if let Some(stype) = state.special_hashes.get(&hash).map(|v| v.clone()) {
-            return handle_special_redirect(&state, &stype).await;
+            return handle_special_redirect(&state, &headers, &stype, uid).await;
         }
     }
 
     // 2. Referer blocking. Admin bypass links skip this.
-    if !is_admin && referer_blocked(&state, &headers, &ip).await {
-        return handle_special_redirect(&state, "one_ad").await;
+    if !is_admin && !completed_ad && referer_blocked(&state, &headers, &ip).await {
+        return handle_special_redirect(&state, &headers, "one_ad", uid).await;
     }
 
     // 3. Per-user ad gate. Skipped when ads are disabled for plgb
-    //    (LB_SHOW_ADS_PLGB), arolinks is not configured, or the link is an
+    //    (LB_SHOW_ADS_PLGB), no provider is configured, or the link is an
     //    admin bypass link (/dl/a/..., /watch/a/...).
-    if ads_enabled && !completed_ad && should_show_ads(&state, &hash).await
-    {
-        if let Some(resp) = ad_redirect(&state, &headers, kind, &hash, &filename).await {
-            return resp;
+    if let Some(uid) = uid.filter(|_| !completed_ad) {
+        if should_show_ads(&state, uid).await {
+            let context = format!("/{}/{}/{}", kind.path(), hash, filename);
+            let action = match kind {
+                LinkKind::Dl => "your download will start",
+                LinkKind::Watch => "your video will start playing",
+            };
+            if let Some(resp) = tracked_ad(
+                &state, &headers, AdSubject::Plgb(uid), &context,
+                |token| format!("/{}/{}/{token}/{}", kind.path(), hash, filename), action,
+            ).await {
+                return resp;
+            }
         }
-        // Ad could not be built (no Host / shorten failed) → serve directly.
     }
 
     // 4. Rate limit (unchanged).

@@ -11,7 +11,7 @@ pub fn html_attr_escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-/// Interstitial page shown *before* the arolinks ad. It explains what will
+/// Interstitial page shown before the ad. It explains what will
 /// happen, offers a Proceed button, and auto-redirects to `target_url` after 3s
 /// so users know the link is genuine. `action_desc` completes the sentence
 /// "After you complete it, ...".
@@ -109,6 +109,15 @@ pub fn ad_token_unavailable_page() -> Response {
         "Temporarily unavailable",
         "The ad-token service is not available right now. Please try again later.",
         "#f6ad55",
+    )
+}
+
+pub fn ad_token_daily_limit_page() -> Response {
+    message_page(
+        "\u{2705}",
+        "Daily ad limit reached",
+        "No more ads are available for this ad bank today. The daily limit resets at midnight UTC.",
+        "#68d391",
     )
 }
 

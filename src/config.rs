@@ -73,7 +73,9 @@ impl AdBankPolicy {
 
 pub struct Config {
     pub arolinks_api: Option<String>,
-    pub arolinks_endpoint: String,
+    pub gplinks_api: Option<String>,
+    pub arolinks_percent: u32,
+    pub daily_ads_per_provider: i64,
     pub admin_key: String,
     /// Secret used to HMAC-sign ad-callback tokens (falls back to admin_key).
     pub ad_secret: String,
@@ -140,9 +142,22 @@ impl Config {
             .map(|v| !matches!(v.trim().to_lowercase().as_str(), "0" | "false" | "no" | "off"))
             .unwrap_or(true);
 
+        let read_positive = |name, default, max| match std::env::var(name) {
+            Ok(value) => value
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|&value| (1..=max).contains(&value))
+                .with_context(|| format!("{name} must be a whole number between 1 and {max}")),
+            Err(std::env::VarError::NotPresent) => Ok(default),
+            Err(e) => Err(e).with_context(|| format!("Reading {name}")),
+        };
+
         Ok(Config {
-            arolinks_api: std::env::var("AROLINKS_API_TOKEN").ok(),
-            arolinks_endpoint: "https://arolinks.com/api".to_string(),
+            arolinks_api: provider_token("LB_ENABLE_AROLINKS", "AROLINKS_API_TOKEN", true)?,
+            gplinks_api: provider_token("LB_ENABLE_GPLINKS", "GPLINKS_API_TOKEN", false)?,
+            arolinks_percent: read_positive("LB_AD_AROLINKS_PERCENT", 50, 100)?,
+            daily_ads_per_provider: i64::from(read_positive("LB_AD_DAILY_LIMIT_PER_PROVIDER", 2, u32::MAX)?),
             admin_key,
             ad_secret,
             show_ads_plgb,
@@ -176,6 +191,29 @@ impl Config {
                 .collect(),
             best_cdn_ttl: Duration::from_secs(poll_interval),
         })
+    }
+}
+
+fn provider_token(switch: &str, token_var: &str, default: bool) -> Result<Option<String>> {
+    let enabled = match std::env::var(switch) {
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => anyhow::bail!("{switch} must be on or off"),
+        },
+        Err(std::env::VarError::NotPresent) => default,
+        Err(e) => return Err(e).with_context(|| format!("Reading {switch}")),
+    };
+    if !enabled {
+        return Ok(None);
+    }
+    match std::env::var(token_var) {
+        Ok(token) if !token.trim().is_empty() => Ok(Some(token)),
+        Ok(_) | Err(std::env::VarError::NotPresent) => {
+            tracing::warn!("{token_var} is missing; provider will not be used");
+            Ok(None)
+        }
+        Err(e) => Err(e).with_context(|| format!("Reading {token_var}")),
     }
 }
 

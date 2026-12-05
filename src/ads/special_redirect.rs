@@ -1,51 +1,87 @@
-//! Special-hash forced redirect flow (zero_ad / one_ad / two_ad) — plgb only.
+//! PLGB forced redirects to Telegram, optionally via one or two ads.
 
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::{
+    extract::{Path, State},
+    http::HeaderMap,
+    response::{IntoResponse, Redirect, Response},
+};
 
-use crate::ads::arolinks::arolinks_shorten;
-use crate::state::AppState;
+use crate::{
+    mongo::{ad_bank::{record_completion, AdCompletion}, ad_gating::AdSubject},
+    state::AppState,
+    time_utils::now_unix_f64,
+};
 
-pub async fn handle_special_redirect(state: &AppState, special_type: &str) -> Response {
-    let tg = state.config.tg_redirect.clone();
-    if !state.config.show_ads_plgb {
-        return Redirect::to(&tg).into_response();
+use super::{providers::{any_enabled, providers, tracked_ad}, tokens::verify_provider_token};
+
+fn telegram(state: &AppState) -> Response {
+    Redirect::to(&state.config.tg_redirect).into_response()
+}
+
+fn stage_path(subject: AdSubject, remaining: u8) -> String {
+    format!("/ad-special/{}/{remaining}", subject.user_id())
+}
+
+async fn tracked_stage(state: &AppState, headers: &HeaderMap, subject: AdSubject, remaining: u8) -> Response {
+    if remaining == 0 {
+        return telegram(state);
+    }
+    let path = stage_path(subject, remaining);
+    let action = if remaining == 1 { "you'll continue to Telegram" } else { "you'll continue to the next step" };
+    tracked_ad(state, headers, subject, &path, |token| format!("{path}/{token}"), action)
+        .await.unwrap_or_else(|| telegram(state))
+}
+
+pub async fn handle_special_redirect(state: &AppState, headers: &HeaderMap, special_type: &str, uid: Option<i64>) -> Response {
+    let count = match special_type {
+        "one_ad" => 1,
+        "two_ad" => 2,
+        _ => return telegram(state),
+    };
+    if !state.config.show_ads_plgb || !any_enabled(&state.config) {
+        return telegram(state);
+    }
+    if let Some(uid) = uid {
+        return tracked_stage(state, headers, AdSubject::Plgb(uid), count).await;
     }
 
-    match special_type {
-        // zero_ad: no ads – go straight to the Telegram bot
-        "zero_ad" => Redirect::to(&tg).into_response(),
-
-        // one_ad: one Arolinks ad, destination is the Telegram bot
-        "one_ad" => {
-            if let Some(api) = &state.config.arolinks_api {
-                if let Some(short) =
-                    arolinks_shorten(&state.http_client, api, &state.config.arolinks_endpoint, &tg).await
-                {
-                    return Redirect::to(&short).into_response();
-                }
+    // Anonymous redirects have no durable identity to apply a per-user cap to.
+    let mut destination = state.config.tg_redirect.clone();
+    for _ in 0..count {
+        let mut shortened = None;
+        for provider in providers(&state.config, |_| true) {
+            if let Some(url) = provider.shorten(state, &destination).await {
+                shortened = Some(url);
+                break;
             }
-            Redirect::to(&tg).into_response()
         }
-
-        // two_ad: two chained Arolinks ads; second ad leads to Telegram bot
-        "two_ad" => {
-            if let Some(api) = &state.config.arolinks_api {
-                if let Some(short2) =
-                    arolinks_shorten(&state.http_client, api, &state.config.arolinks_endpoint, &tg).await
-                {
-                    if let Some(short1) =
-                        arolinks_shorten(&state.http_client, api, &state.config.arolinks_endpoint, &short2).await
-                    {
-                        return Redirect::to(&short1).into_response();
-                    }
-                    // Second shorten failed – degrade to one ad
-                    return Redirect::to(&short2).into_response();
-                }
-            }
-            Redirect::to(&tg).into_response()
+        match shortened {
+            Some(url) => destination = url,
+            None => break,
         }
+    }
+    Redirect::to(&destination).into_response()
+}
 
-        // Unknown type – fall back to Telegram bot
-        _ => Redirect::to(&tg).into_response(),
+pub async fn special_ad_callback(
+    State(state): State<AppState>,
+    Path((uid, remaining, token)): Path<(i64, u8, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if !state.config.show_ads_plgb || !any_enabled(&state.config) || !(1..=2).contains(&remaining) {
+        return telegram(&state);
+    }
+    let subject = AdSubject::Plgb(uid);
+    let path = stage_path(subject, remaining);
+    let Some((provider, revision)) = verify_provider_token(&state.config.ad_secret, subject, &path, &token) else {
+        return telegram(&state);
+    };
+    match record_completion(&state, subject, revision, provider, now_unix_f64(), AdCompletion::ForcedRedirect).await {
+        Ok(Some(_)) => tracked_stage(&state, &headers, subject, remaining - 1).await,
+        Ok(None) => telegram(&state),
+        Err(e) => {
+            tracing::warn!("Could not record forced PLGB ad completion: {}", e);
+            telegram(&state)
+        }
     }
 }

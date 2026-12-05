@@ -16,3 +16,7 @@ pub fn now_unix_f64() -> f64 {
         .unwrap_or_default()
         .as_secs_f64()
 }
+
+pub fn utc_day(timestamp: u64) -> i64 {
+    (timestamp / 86_400) as i64
+}

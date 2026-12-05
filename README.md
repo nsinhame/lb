@@ -14,7 +14,7 @@ Both Python projects live in this repo only as reference implementations for the
 - **Load-balanced CDN routing** — picks the CDN with the lowest reported load (±1 tie-break, random), deduplicated by resolved IP so multi-hostname CDNs on the same box aren't double-counted.
 - **Background health checks** — polls every registered CDN on a timer, auto-purges CDNs that fail health checks `fail_threshold` times in a row, and persists the registry in MongoDB so it survives restarts across instances.
 - **Streaming reverse proxy for `/watch`** — buffers and rewrites the HTML watch page (video `src` injection) from the chosen plgb CDN; everything else (downloads, telethon links) is a plain redirect.
-- **Ad monetization (optional)** — regular Arolinks ads use configurable eligibility and cooldowns; PLGB special hashes can use `zero_ad`/`one_ad`/`two_ad` flows. Users can pre-watch ads to bank time, independently per bot in Telethon. Ad callbacks are HMAC-signed and expire after 1 hour.
+- **Ad monetization (optional)** — Arolinks and GPLinks use configurable eligibility, cooldowns, traffic split, and daily provider caps. PLGB special hashes can use `zero_ad`/`one_ad`/`two_ad` flows. Users can pre-watch ads to bank time, independently per bot in Telethon. Ad callbacks are HMAC-signed and expire after 1 hour.
 - **Referer blocking & per-IP rate limiting** (plgb only).
 - **Admin dashboard** at `/nitai` — live CDN status/load table for both pools, admin-key gated.
 - **Per-pool master switches** — each pool's routes, poller and ad monetization can be independently disabled via env vars.
@@ -83,7 +83,6 @@ All configuration is via environment variables (loaded from `.env` if present).
 | `LB_TTL_SECONDS` | `18000` (5h) | Sliding window for the rate limiter. |
 | `LB_REDIRECT_CODE` | `307` | HTTP status used for CDN redirects. |
 | `LB_REFERER_WHITELIST` | *(empty)* | Comma-separated list of allowed referer hostnames (suffix-matched). CDN hostnames and loopback are always trusted. plgb only. |
-| `AROLINKS_API_TOKEN` | *(unset)* | Enables Arolinks. Without it, links skip Arolinks and pre-watch is unavailable. |
 | `IS_LEADER` | `1` | Set to `0` to disable this instance's CDN pollers (e.g. secondary replicas). Not needed on Koyeb's free tier (single instance). |
 
 ### Per-pool switches
@@ -92,10 +91,25 @@ All configuration is via environment variables (loaded from `.env` if present).
 |---|---|---|
 | `LB_ENABLE_PLGB` | on | Removes `/add_cdn`, `/dl/*`, `/watch/*`, skips the plgb poller and CDN loading entirely. |
 | `LB_ENABLE_TELETHON` | on | Removes `/add_cdn_telethon`, `/t/dl/*`, `/t/wt/*`, `/t/ad-tokens/*`, skips the telethon poller and CDN loading entirely. |
-| `LB_SHOW_ADS_PLGB` | on | Disables all PLGB Arolinks ads. Special-hash and blocked-referer redirects still go straight to Telegram; `/ad-tokens` shows an "ads are off" page. |
-| `LB_SHOW_ADS_TELETHON` | on | Disables Telethon Arolinks ads on `/t/dl`, `/t/wt`, and `/t/ad-tokens`. |
+| `LB_SHOW_ADS_PLGB` | on | Disables all PLGB ads. Special-hash and blocked-referer redirects still go straight to Telegram; `/ad-tokens` shows an "ads are off" page. |
+| `LB_SHOW_ADS_TELETHON` | on | Disables Telethon ads on `/t/dl`, `/t/wt`, and `/t/ad-tokens`. |
 
 Any of these accept `0`/`false`/`no`/`off` (case-insensitive) to disable; anything else, or unset, means on.
+
+### Ad providers and daily limits
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LB_ENABLE_AROLINKS` | `on` | Allow Arolinks when its token is configured. |
+| `AROLINKS_API_TOKEN` | *(unset)* | Arolinks API token. |
+| `LB_ENABLE_GPLINKS` | `off` | Allow GPLinks when its token is configured. |
+| `GPLINKS_API_TOKEN` | *(unset)* | GPLinks API token. |
+| `LB_AD_AROLINKS_PERCENT` | `50` | Target percentage (`1`–`100`) of new ads offered through Arolinks when both providers are available. GPLinks gets the remainder. |
+| `LB_AD_DAILY_LIMIT_PER_PROVIDER` | `2` | Positive whole-number limit of completed ads per provider, per user, per UTC day. Telethon counts separately for each bot/user pair. |
+
+Set API tokens as Koyeb secrets. The percentage is a weighted choice, not an exact daily allocation. A disabled, capped, or failing provider gives way to the other available provider. For example, after completing two Arolinks ads with the default cap, the next eligible ad uses GPLinks even if Arolinks is set to `100`. Once both providers reach the cap, regular links skip ads and the ad bank stops offering them. With only one provider enabled, its cap alone applies.
+
+Only ads completed through a load-balancer callback count. Regular links, pre-watch ads, and PLGB forced redirects with a known owner share the same MongoDB counters. Anonymous PLGB forced redirects still use enabled providers but cannot apply a per-user cap. Counts reset at **00:00 UTC**; existing cooldowns, eligibility rules, and ad-bank capacity still apply.
 
 ### Per-pool ad thresholds
 

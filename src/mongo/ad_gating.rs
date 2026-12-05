@@ -61,14 +61,10 @@ async fn user_has_min_files(state: &AppState, user_id: i64, min: i64) -> bool {
 ///
 /// Check the PLGB account-age and link-count minimums, then the ad timer.
 /// Missing eligibility data or a query error skips the ad.
-pub async fn should_show_ads(state: &AppState, hash: &str) -> bool {
+pub async fn should_show_ads(state: &AppState, uid: i64) -> bool {
     let Some(users) = state.mongo_users_col.as_ref() else {
         return false;
     };
-    let Some(uid) = file_user_id(state, hash).await else {
-        return false;
-    };
-
     let user_doc = match users.find_one(doc! { "id": uid }, None).await {
         Ok(Some(doc)) => doc,
         Ok(None) => return false, // no user doc → serve (loop-safe)
@@ -98,13 +94,6 @@ pub async fn should_show_ads(state: &AppState, hash: &str) -> bool {
     }
 
     ad_is_due(state, AdSubject::Plgb(uid), now).await
-}
-
-pub async fn update_ad_watch_time(state: &AppState, hash: &str) -> bool {
-    let Some(uid) = file_user_id(state, hash).await else {
-        return false;
-    };
-    set_ad_watch_time(state, AdSubject::Plgb(uid), now_unix_f64()).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,41 +159,25 @@ pub async fn user_ad_watch_time(state: &AppState, subject: AdSubject) -> Option<
     }
 }
 
-pub async fn set_ad_watch_time(state: &AppState, subject: AdSubject, value: f64) -> bool {
-    let Some(times) = state.mongo_ad_times.as_ref() else {
-        return false;
-    };
-    // Completing a link ad must not shorten previously banked time.
-    let update = doc! { "$max": { "ad_watch_time": value } };
-    let opts = mongodb::options::UpdateOptions::builder().upsert(true).build();
-    match times.update_one(subject.filter(), update, opts).await {
-        Ok(_) => true,
-        Err(e) => {
-            tracing::warn!("Failed to set ad timer for {:?}: {}", subject, e);
-            false
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn timers_and_purchase_tokens_are_independent_per_bot() {
-        use crate::ads::tokens::{sign_purchase_token, verify_purchase_token};
+        use crate::ads::{providers::Provider, tokens::{sign_provider_token, verify_provider_token}};
 
         let a = AdSubject::Telethon { bot_id: 1, user_id: 42 };
         let b = AdSubject::Telethon { bot_id: 2, user_id: 42 };
         let plgb = AdSubject::Plgb(42);
         assert_ne!(a.filter(), b.filter());
         assert_ne!(a.filter(), plgb.filter());
-        let token = sign_purchase_token("test", &a.scope(), a.user_id(), "abcd", 2, u64::MAX);
-        assert_eq!(verify_purchase_token("test", &a.scope(), a.user_id(), "abcd", &token), Some(2));
-        assert_eq!(verify_purchase_token("test", &b.scope(), b.user_id(), "abcd", &token), None);
-        assert_eq!(verify_purchase_token("test", &plgb.scope(), plgb.user_id(), "abcd", &token), None);
-        assert_eq!(verify_purchase_token("test", &a.scope(), a.user_id(), "efgh", &token), None);
-        let tampered = token.replacen("2.", "3.", 1);
-        assert_eq!(verify_purchase_token("test", &a.scope(), a.user_id(), "abcd", &tampered), None);
+        let token = sign_provider_token("test", a, "abcd", 2, Provider::Arolinks);
+        assert_eq!(verify_provider_token("test", a, "abcd", &token), Some((Provider::Arolinks, 2)));
+        assert_eq!(verify_provider_token("test", b, "abcd", &token), None);
+        assert_eq!(verify_provider_token("test", plgb, "abcd", &token), None);
+        assert_eq!(verify_provider_token("test", a, "efgh", &token), None);
+        let tampered = token.replacen("arolinks", "gplinks", 1);
+        assert_eq!(verify_provider_token("test", a, "abcd", &tampered), None);
     }
 }
